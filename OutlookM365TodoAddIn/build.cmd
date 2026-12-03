@@ -2,9 +2,12 @@
 :: @file       build.cmd
 :: @brief      Build + ClickOnce-Publish (Release) fuer OutlookM365TodoAddIn
 :: @author     Gerhard Lustig <gerhard@lustig.at>
-:: @version    1.5.1
-:: @date       2026-12-01
+:: @version    1.5.2
+:: @date       2026-12-03
 :: @history
+::   1.5.2 (2026-12-03) - ApplicationVersion wird vor pre-build.bat hochgezaehlt: der Commit enthaelt
+::                        damit die Versionsnummer des gebauten Stands, und git push (post-publish.bat)
+::                        liefert nicht mehr die Version des Vorgaengerbuilds
 ::   1.5.1 (2026-12-01) - Kommentar korrigiert: kopiert wird nach PUBDIR, nicht nach PublishUrl der .csproj
 ::   1.5.0 (2026-11-30) - git push (post-publish.bat) am Ende dieses Skripts statt als PostBuildEvent
 ::                        der .csproj: der PostBuildEvent pushte bei JEDEM Build (auch Debug/F5 in VS)
@@ -38,17 +41,17 @@ if not defined MSBUILD (
 )
 echo [build] MSBuild: %MSBUILD%
 
+:: ApplicationRevision hochzaehlen (AutoIncrementApplicationRevision greift nur in der VS-IDE, nicht bei MSBuild-CLI)
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "$p='%CSPROJ%'; $x=Get-Content -Raw -Encoding UTF8 $p; $m=[regex]::Match($x,'<ApplicationVersion>(\d+)\.(\d+)\.(\d+)\.(\d+)</ApplicationVersion>'); if(-not $m.Success){ Write-Host '[build] FEHLER: ApplicationVersion nicht gefunden'; exit 1 }; $v='{0}.{1}.{2}.{3}' -f $m.Groups[1].Value,$m.Groups[2].Value,$m.Groups[3].Value,([int]$m.Groups[4].Value+1); $x=$x.Replace($m.Value,'<ApplicationVersion>'+$v+'</ApplicationVersion>'); [IO.File]::WriteAllText($p,$x,(New-Object Text.UTF8Encoding $true)); Write-Host ('[build] ApplicationVersion: ' + $v)"
+if errorlevel 1 exit /b 1
+
 :: Git-Sicherung des aktuellen Stands vor dem Build (Commit "pre-build Release ...")
 call "%PROJDIR%pre-build.bat" "%PROJDIR%." "Release"
 if errorlevel 1 (
     echo [build] FEHLER: pre-build.bat fehlgeschlagen.
     exit /b 1
 )
-
-:: ApplicationRevision hochzaehlen (AutoIncrementApplicationRevision greift nur in der VS-IDE, nicht bei MSBuild-CLI)
-powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$p='%CSPROJ%'; $x=Get-Content -Raw -Encoding UTF8 $p; $m=[regex]::Match($x,'<ApplicationVersion>(\d+)\.(\d+)\.(\d+)\.(\d+)</ApplicationVersion>'); if(-not $m.Success){ Write-Host '[build] FEHLER: ApplicationVersion nicht gefunden'; exit 1 }; $v='{0}.{1}.{2}.{3}' -f $m.Groups[1].Value,$m.Groups[2].Value,$m.Groups[3].Value,([int]$m.Groups[4].Value+1); $x=$x.Replace($m.Value,'<ApplicationVersion>'+$v+'</ApplicationVersion>'); [IO.File]::WriteAllText($p,$x,(New-Object Text.UTF8Encoding $true)); Write-Host ('[build] ApplicationVersion: ' + $v)"
-if errorlevel 1 exit /b 1
 
 :: Rebuild + Publish Release; MSBuild-CLI erzeugt das Paket nur in bin\Release\app.publish\
 "%MSBUILD%" "%CSPROJ%" /t:Rebuild;Publish /p:Configuration=Release /p:Platform=AnyCPU /m /nologo /v:minimal

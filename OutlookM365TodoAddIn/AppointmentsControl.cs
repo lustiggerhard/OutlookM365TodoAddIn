@@ -2,9 +2,15 @@
  * @file    AppointmentsControl.cs
  * @brief   UserControl: Monatskalender + Terminliste.
  * @author  Gerhard Lustig <gerhard@lustig.at>
- * @version 2.15.1
- * @date    2026-12-01
+ * @version 2.16.0
+ * @date    2026-12-03
  * @history
+ *   2.16.0 2026-12-03  Fehlerbereinigung nach Code-Review:
+ *                      - GetBoldDates: bei Abbruch durch READ_BUDGET_MS wird das unvollständige Ergebnis
+ *                        nicht mehr in _gridCache abgelegt (fette Tage fehlten sonst bis zum nächsten
+ *                        InvalidateAndRefresh).
+ *                      - OnHandleCreated: Erstladung über den Resize-Debounce-Timer abgesichert, falls nach
+ *                        dem Anlegen des Task Panes kein Resize-Ereignis mehr kommt.
  *   2.15.1 2026-12-01  Farben aus dem Outlook-Screenshot: Balken ohne Kategorie #1985D8, Heute im
  *                      Monatskalender #0072C6 mit weißer Schrift (statt #EDEBE9 aus 2.15.0); Heute hat
  *                      Vorrang vor der Auswahl, damit es auch ausgewählt blau bleibt.
@@ -384,6 +390,14 @@ namespace OutlookM365TodoAddIn
             Accounts = Properties.Settings.Default.Accounts;
         }
 
+        // Erstladung absichern: der Resize-Debounce-Timer lädt die Termine. Kommt nach dem Anlegen des
+        // Task Panes kein Resize mehr, bliebe die Liste bis zum nächsten Refresh leer.
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            if (_resizeTimer != null) { _resizeTimer.Stop(); _resizeTimer.Start(); }
+        }
+
         private void InitCachedFonts()
         {
             var ff    = Font.FontFamily;
@@ -734,7 +748,8 @@ namespace OutlookM365TodoAddIn
                 Log("GetBoldDates " + gridStart.ToString("yyyy-MM-dd") + ": " + sw.ElapsedMilliseconds + " ms");
             Perf("  fette Tage " + gridStart.ToString("yyyy-MM-dd") + ": " + sw.ElapsedMilliseconds + " ms, " + bold.Count + " Tage");
 
-            _gridCache[gridStart] = bold;
+            // Unvollständiges Ergebnis (Zeitbudget überschritten) nicht cachen — nächster Aufbau versucht es erneut
+            if (!aborted) _gridCache[gridStart] = bold;
             return bold;
         }
 

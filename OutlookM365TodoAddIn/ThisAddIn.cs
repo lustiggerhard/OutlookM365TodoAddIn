@@ -2,9 +2,15 @@
  * @file    ThisAddIn.cs
  * @brief   VSTO Add-In Einstiegspunkt.
  * @author  Gerhard Lustig <gerhard@lustig.at>
- * @version 1.10.0
- * @date    2026-12-01
+ * @version 1.11.0
+ * @date    2026-12-03
  * @history
+ *   1.11.0 2026-12-03  Fehlerbereinigung nach Code-Review:
+ *                      - Kalender-Events (ItemAdd/Change/Remove) für alle Stores, die auch die Terminliste
+ *                        liest (Einstellung Accounts), nicht nur für den Default-Store.
+ *                      - CreateTaskPane: Retry bei E_FAIL nur noch für das Anlegen von Control + Task Pane;
+ *                        das Verdrahten (Events, Timer) läuft genau einmal. Ein bei fehlgeschlagenem
+ *                        CustomTaskPanes.Add angelegtes Control wird entsorgt (keine doppelten Panes/Handler).
  *   1.10.0 2026-12-01  Doppelte Accounts-Zuweisung entfernt (setzt der Konstruktor von
  *                      AppointmentsControl). Laufzeitmessung Startup/CreateTaskPane (PERF_TRACE).
  *   1.9.3  2026-11-30  Diagnose-Trace (Startup/CreateTaskPane) wieder entfernt; Fehler-Log bleibt.
@@ -39,6 +45,8 @@
 
 using Microsoft.Win32;
 using System;
+using System.Collections.Generic;
+using System.Collections.Specialized;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using Office = Microsoft.Office.Core;
@@ -58,8 +66,8 @@ namespace OutlookM365TodoAddIn
 
         // COM-Objekte, an denen Events hängen: müssen in Klassenfeldern leben,
         // sonst sammelt der GC den RCW ein und die Events feuern nicht mehr.
-        private Outlook.Folder   _calFolder;
-        private Outlook.Items    _calItems;
+        private readonly List<Outlook.Folder> _calFolders   = new List<Outlook.Folder>();
+        private readonly List<Outlook.Items>  _calItemsList = new List<Outlook.Items>();
         private Outlook.Explorer _explorer;
 
         // E_FAIL HRESULT als signed int (0x80004005)
@@ -130,12 +138,17 @@ namespace OutlookM365TodoAddIn
         // Retry-Wrapper: ActiveExplorer() ist beim Startup manchmal noch nicht bereit
         // (Window-Handle noch nicht valide) -> CustomTaskPanes.Add wirft dann E_FAIL.
         // Statt fixem Delay: bei E_FAIL erneut versuchen, Delay steigt pro Versuch um 1s.
+        // Nur Phase 1 (Control + Task Pane anlegen) wird wiederholt; Phase 2 (WireTaskPane) läuft
+        // genau einmal, sonst entstünden bei einem späteren E_FAIL doppelte Panes und Event-Handler.
         private void CreateTaskPane(int retriesLeft, int nextDelayMs)
         {
             var swPane = System.Diagnostics.Stopwatch.StartNew();
+            Outlook.Explorer explorer;
+
+            // Phase 1: Control + Task Pane anlegen (mit Retry)
             try
             {
-                var explorer = this.Application.ActiveExplorer();
+                explorer = this.Application.ActiveExplorer();
                 if (explorer == null)
                 {
                     if (retriesLeft > 0)
@@ -147,79 +160,114 @@ namespace OutlookM365TodoAddIn
                     return;
                 }
 
-                this.AppControl = new AppointmentsControl();
-
-                ToDoTaskPane = this.CustomTaskPanes.Add(this.AppControl, " ");
-                // Handler vor dem Setzen von Visible anhängen, damit der Ribbon-Toggle mitzieht
-                // (_taskPaneCreated ist hier noch false → Settings werden dabei nicht überschrieben).
-                ToDoTaskPane.VisibleChanged += ToDoTaskPane_VisibleChanged;
-                ToDoTaskPane.Visible = Properties.Settings.Default.Visible;
-                ToDoTaskPane.Width = Properties.Settings.Default.Width;
-                ToDoTaskPane.DockPosition = Office.MsoCTPDockPosition.msoCTPDockPositionRight;
-                ToDoTaskPane.DockPositionRestrict = Office.MsoCTPDockPositionRestrict.msoCTPDockPositionRestrictNoHorizontal;
-                SyncRibbonToggle();
-
-                // Breite nur alle 500 ms speichern (nicht auf jeden Resize-Pixel)
-                _widthTimer = new System.Windows.Forms.Timer { Interval = 500 };
-                _widthTimer.Tick += (s, e) =>
+                var ctl = new AppointmentsControl();
+                try
                 {
-                    _widthTimer.Stop();
-                    try { Properties.Settings.Default.Width = ToDoTaskPane.Width; }
-                    catch { /* TaskPane nicht (mehr) verfügbar */ }
-                };
-                this.AppControl.SizeChanged += appControl_SizeChanged;
-
-                _taskPaneCreated = true;
-
-                // Kalender-Änderungen des Default-Stores überwachen.
-                // Entprellt: ein Sync löst viele ItemChange-Events aus — erst 750 ms nach dem
-                // letzten Event einmal neu laden.
-                _itemEventTimer = new System.Windows.Forms.Timer { Interval = 750 };
-                _itemEventTimer.Tick += (s, e) =>
-                {
-                    _itemEventTimer.Stop();
-                    RefreshAppControl();
-                };
-
-                _calFolder = this.Application.Session.GetDefaultFolder(
-                    Outlook.OlDefaultFolders.olFolderCalendar) as Outlook.Folder;
-                if (_calFolder != null)
-                {
-                    _calItems = _calFolder.Items;
-                    ((Outlook.ItemsEvents_Event)_calItems).ItemAdd    += CalItems_ItemAddOrChange;
-                    ((Outlook.ItemsEvents_Event)_calItems).ItemChange += CalItems_ItemAddOrChange;
-                    ((Outlook.ItemsEvents_Event)_calItems).ItemRemove += CalItems_ItemRemove;
+                    ToDoTaskPane = this.CustomTaskPanes.Add(ctl, " ");
                 }
-
-                this.AppControl.SelectedDate = DateTime.Today;
-
-                ((Microsoft.Office.Interop.Outlook.ApplicationEvents_11_Event)this.Application).Quit
-                    += Application_Quit;
-
-                _explorer = explorer;
-                ((Outlook.ExplorerEvents_10_Event)_explorer).Deactivate += ThisAddIn_Deactivate;
-                ((Outlook.ExplorerEvents_10_Event)_explorer).Activate   += Explorer_Activate;
-
-                // Auto-Refresh alle 30 Minuten
-                _refreshTimer = new System.Windows.Forms.Timer { Interval = 30 * 60 * 1000 };
-                _refreshTimer.Tick += (s, e) => RefreshAppControl();
-                _refreshTimer.Start();
-                AppointmentsControl.Perf("CreateTaskPane: " + swPane.ElapsedMilliseconds + " ms (Versuche übrig: " + retriesLeft + ")");
+                catch
+                {
+                    ctl.Dispose();   // Control wird beim Retry neu angelegt — das alte nicht liegen lassen
+                    throw;
+                }
+                this.AppControl = ctl;
             }
             catch (COMException comExc) when (comExc.HResult == HRESULT_E_FAIL)
             {
                 if (retriesLeft > 0)
-                {
                     ScheduleTaskPaneRetry(retriesLeft, nextDelayMs);
-                }
                 else
-                {
                     MessageBox.Show(string.Format("Error creating TaskPane (nach allen Retries): {0}", comExc.ToString()));
-                }
+                return;
             }
             catch (Exception exc)
             {
                 MessageBox.Show(string.Format("Error creating TaskPane: {0}", exc.ToString()));
+                return;
+            }
+
+            // Phase 2: Events, Timer und Einstellungen verdrahten (ohne Retry)
+            try
+            {
+                WireTaskPane(explorer);
+                AppointmentsControl.Perf("CreateTaskPane: " + swPane.ElapsedMilliseconds + " ms (Versuche übrig: " + retriesLeft + ")");
+            }
+            catch (Exception exc)
+            {
+                AppointmentsControl.Log("ThisAddIn.WireTaskPane", exc);
+                MessageBox.Show(string.Format("Error creating TaskPane: {0}", exc.ToString()));
+            }
+        }
+
+        private void WireTaskPane(Outlook.Explorer explorer)
+        {
+            // Handler vor dem Setzen von Visible anhängen, damit der Ribbon-Toggle mitzieht
+            // (_taskPaneCreated ist hier noch false → Settings werden dabei nicht überschrieben).
+            ToDoTaskPane.VisibleChanged += ToDoTaskPane_VisibleChanged;
+            ToDoTaskPane.Visible = Properties.Settings.Default.Visible;
+            ToDoTaskPane.Width = Properties.Settings.Default.Width;
+            ToDoTaskPane.DockPosition = Office.MsoCTPDockPosition.msoCTPDockPositionRight;
+            ToDoTaskPane.DockPositionRestrict = Office.MsoCTPDockPositionRestrict.msoCTPDockPositionRestrictNoHorizontal;
+            SyncRibbonToggle();
+
+            // Breite nur alle 500 ms speichern (nicht auf jeden Resize-Pixel)
+            _widthTimer = new System.Windows.Forms.Timer { Interval = 500 };
+            _widthTimer.Tick += (s, e) =>
+            {
+                _widthTimer.Stop();
+                try { Properties.Settings.Default.Width = ToDoTaskPane.Width; }
+                catch { /* TaskPane nicht (mehr) verfügbar */ }
+            };
+            this.AppControl.SizeChanged += appControl_SizeChanged;
+
+            _taskPaneCreated = true;
+
+            // Kalender-Änderungen überwachen.
+            // Entprellt: ein Sync löst viele ItemChange-Events aus — erst 750 ms nach dem
+            // letzten Event einmal neu laden.
+            _itemEventTimer = new System.Windows.Forms.Timer { Interval = 750 };
+            _itemEventTimer.Tick += (s, e) =>
+            {
+                _itemEventTimer.Stop();
+                RefreshAppControl();
+            };
+
+            this.AppControl.SelectedDate = DateTime.Today;
+            HookCalendarItems();
+
+            ((Microsoft.Office.Interop.Outlook.ApplicationEvents_11_Event)this.Application).Quit
+                += Application_Quit;
+
+            _explorer = explorer;
+            ((Outlook.ExplorerEvents_10_Event)_explorer).Deactivate += ThisAddIn_Deactivate;
+            ((Outlook.ExplorerEvents_10_Event)_explorer).Activate   += Explorer_Activate;
+
+            // Auto-Refresh alle 30 Minuten
+            _refreshTimer = new System.Windows.Forms.Timer { Interval = 30 * 60 * 1000 };
+            _refreshTimer.Tick += (s, e) => RefreshAppControl();
+            _refreshTimer.Start();
+        }
+
+        // Kalender-Events für dieselben Stores, die AppointmentsControl liest (Accounts; leer = alle).
+        // Folder und Items in Klassenfeldern halten, sonst gehen die Events nach einem GC-Lauf verloren.
+        private void HookCalendarItems()
+        {
+            StringCollection acc = AppControl != null ? AppControl.Accounts : null;
+            foreach (Outlook.Store store in this.Application.Session.Stores)
+            {
+                try
+                {
+                    if (!(acc == null || acc.Count == 0 || acc.Contains(store.DisplayName))) continue;
+                    var folder = store.GetDefaultFolder(Outlook.OlDefaultFolders.olFolderCalendar) as Outlook.Folder;
+                    if (folder == null) continue;
+                    var items = folder.Items;
+                    ((Outlook.ItemsEvents_Event)items).ItemAdd    += CalItems_ItemAddOrChange;
+                    ((Outlook.ItemsEvents_Event)items).ItemChange += CalItems_ItemAddOrChange;
+                    ((Outlook.ItemsEvents_Event)items).ItemRemove += CalItems_ItemRemove;
+                    _calFolders.Add(folder);
+                    _calItemsList.Add(items);
+                }
+                catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.HookCalendarItems: Store übersprungen", ex); }
             }
         }
 
