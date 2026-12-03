@@ -2,9 +2,20 @@
  * @file    AppointmentsControl.cs
  * @brief   UserControl: Monatskalender + Terminliste.
  * @author  Gerhard Lustig <gerhard@lustig.at>
- * @version 2.16.0
+ * @version 2.17.0
  * @date    2026-12-03
  * @history
+ *   2.17.0 2026-12-03  COM-Objekte freigeben (ComUtil, Best-Practice-Review):
+ *                      - Termin-Cache: der abgelöste Cache wird nach dem Neuaufbau der Liste freigegeben
+ *                        (nicht davor: die alten Zeilen halten noch Verweise). InvalidateAndRefresh setzt
+ *                        den Cache nur noch über _cacheYear = -1 als veraltet, statt ihn zu verwerfen.
+ *                      - Store, Kalenderordner, Items und die Termine von GetBoldDates werden nach Gebrauch
+ *                        freigegeben; ebenso die Zwischen-Items in GetAppointmentsInRange/CollectAppointments.
+ *                      - Dispose gibt den Cache frei.
+ *                      - Termine, die ein offenes Kontextmenü oder ein Dialog (Öffnen/Löschen) noch braucht,
+ *                        werden beim Cache-Austausch nicht sofort freigegeben (_deferredRelease), sondern erst,
+ *                        wenn sie nicht mehr in Gebrauch sind (_contextMenuAppt/_openAppt). Menü und modale
+ *                        Dialoge pumpen Timer-Nachrichten, ein Refresh kann also währenddessen laufen.
  *   2.16.0 2026-12-03  Fehlerbereinigung nach Code-Review:
  *                      - GetBoldDates: bei Abbruch durch READ_BUDGET_MS wird das unvollständige Ergebnis
  *                        nicht mehr in _gridCache abgelegt (fette Tage fehlten sonst bis zum nächsten
@@ -243,6 +254,8 @@ namespace OutlookM365TodoAddIn
         private DateTime                   _lastKnownDate   = DateTime.Today;
         private ToolTip                    _listToolTip;   // Terminliste — wird bei jedem Neuaufbau geleert
         private Outlook.AppointmentItem    _contextMenuAppt = null;
+        private Outlook.AppointmentItem    _openAppt        = null;   // Termin, den OpenAppt gerade (ggf. in einem Dialog) benutzt
+        private readonly List<Outlook.AppointmentItem> _deferredRelease = new List<Outlook.AppointmentItem>();   // abgelöst, aber noch in Gebrauch
         private System.Windows.Forms.Timer _clickTimer;
         private DateTime                   _pendingClickDate;
 
@@ -438,9 +451,25 @@ namespace OutlookM365TodoAddIn
             _fontListHdr?.Dispose(); _fontListHdr = null;
         }
 
-        // Timer und ToolTips entsorgen (Aufruf aus Dispose im Designer-Teil).
+        // Timer, ToolTips und gecachte COM-Objekte entsorgen (Aufruf aus Dispose im Designer-Teil).
         internal void DisposeTimersAndToolTips()
         {
+            if (_cachedAppts != null)
+            {
+                var cached = _cachedAppts;
+                _cachedAppts     = null;
+                _contextMenuAppt = null;
+                _openAppt        = null;
+                ComUtil.ReleaseAll(cached);
+            }
+            if (_deferredRelease.Count > 0)
+            {
+                var deferred = _deferredRelease.ToList();
+                _deferredRelease.Clear();
+                _contextMenuAppt = null;
+                _openAppt        = null;
+                ComUtil.ReleaseAll(deferred);
+            }
             if (_resizeTimer    != null) { _resizeTimer.Stop();    _resizeTimer.Dispose();    _resizeTimer    = null; }
             if (_dayChangeTimer != null) { _dayChangeTimer.Stop(); _dayChangeTimer.Dispose(); _dayChangeTimer = null; }
             if (_clickTimer     != null) { _clickTimer.Stop();     _clickTimer.Dispose();     _clickTimer     = null; }
@@ -550,7 +579,8 @@ namespace OutlookM365TodoAddIn
         internal void InvalidateAndRefresh(string trigger)
         {
             _trigger       = trigger;
-            _cachedAppts   = null;
+            // Cache nur als veraltet markieren (_cacheYear = -1): RetrieveAppointments tauscht ihn aus und
+            // gibt den alten erst frei, nachdem die Liste neu aufgebaut ist.
             _cacheYear     = -1;
             _cacheMonth    = -1;
             _calendarBuilt = DateTime.MinValue;
@@ -713,14 +743,16 @@ namespace OutlookM365TodoAddIn
 
             foreach (Outlook.Store store in Globals.ThisAddIn.Application.Session.Stores)
             {
-                if (aborted) break;
+                if (aborted) { ComUtil.Release(store); break; }
+                Outlook.Folder cal = null;
+                List<Outlook.AppointmentItem> items = null;
                 try
                 {
                     if (!(Accounts == null || Accounts.Count == 0 || Accounts.Contains(store.DisplayName))) continue;
-                    var cal   = store.GetDefaultFolder(Outlook.OlDefaultFolders.olFolderCalendar) as Outlook.Folder;
-                    var items = CollectAppointments(cal,
-                                    gridStart.AddDays(-RANGE_PAD_DAYS),
-                                    gridEnd.AddDays(1 + RANGE_PAD_DAYS));
+                    cal   = store.GetDefaultFolder(Outlook.OlDefaultFolders.olFolderCalendar) as Outlook.Folder;
+                    items = CollectAppointments(cal,
+                                gridStart.AddDays(-RANGE_PAD_DAYS),
+                                gridEnd.AddDays(1 + RANGE_PAD_DAYS));
 
                     foreach (var a in items)
                     {
@@ -743,6 +775,13 @@ namespace OutlookM365TodoAddIn
                     }
                 }
                 catch (Exception ex) { Log("GetBoldDates: Store übersprungen", ex); }
+                finally
+                {
+                    // Termine, Ordner und Store werden hier nicht mehr gebraucht (nur Start/End wurden gelesen)
+                    ComUtil.ReleaseAll(items);
+                    ComUtil.Release(cal);
+                    ComUtil.Release(store);
+                }
             }
             if (sw.ElapsedMilliseconds > SLOW_LOG_MS)
                 Log("GetBoldDates " + gridStart.ToString("yyyy-MM-dd") + ": " + sw.ElapsedMilliseconds + " ms");
@@ -847,23 +886,31 @@ namespace OutlookM365TodoAddIn
                               || _cacheYear  != _selectedDate.Year
                               || _cacheMonth != _selectedDate.Month;
 
+            List<Outlook.AppointmentItem> replaced = null;   // abgelöster Cache — wird nach dem Listenaufbau freigegeben
             if (cacheStale)
             {
                 var appts = new List<Outlook.AppointmentItem>();
                 foreach (Outlook.Store store in Globals.ThisAddIn.Application.Session.Stores)
                 {
+                    Outlook.Folder cal = null;
                     try
                     {
                         if (!(Accounts == null || Accounts.Count == 0 || Accounts.Contains(store.DisplayName))) continue;
-                        appts.AddRange(RetrieveAppointmentsForFolder(
-                            store.GetDefaultFolder(Outlook.OlDefaultFolders.olFolderCalendar) as Outlook.Folder));
+                        cal = store.GetDefaultFolder(Outlook.OlDefaultFolders.olFolderCalendar) as Outlook.Folder;
+                        appts.AddRange(RetrieveAppointmentsForFolder(cal));
                     }
                     catch (Exception ex) { Log("RetrieveAppointments: Store übersprungen", ex); }
+                    finally
+                    {
+                        ComUtil.Release(cal);
+                        ComUtil.Release(store);
+                    }
                 }
 
                 tLoad = swTotal.ElapsedMilliseconds;
                 appts.Sort(CompareAppointments);
                 tSort = swTotal.ElapsedMilliseconds - tLoad;
+                replaced     = _cachedAppts;
                 _cachedAppts = appts;
                 _cacheYear   = _selectedDate.Year;
                 _cacheMonth  = _selectedDate.Month;
@@ -892,6 +939,12 @@ namespace OutlookM365TodoAddIn
             t0 = swTotal.ElapsedMilliseconds;
             int shown = BuildItemsPanel(visible);
             tList = swTotal.ElapsedMilliseconds - t0;
+            if (replaced != null)
+            {
+                // Die alten Zeilen sind entsorgt (BuildItemsPanel) — jetzt kann der alte Cache freigegeben werden.
+                // Termine, die ein offenes Kontextmenü/Dialog noch braucht, bleiben bis dahin am Leben.
+                ReleaseReplaced(replaced);
+            }
             Perf("[" + _trigger + "] " + (cacheStale ? "laden=" + tLoad + "ms sortieren=" + tSort + "ms " : "Cache ")
                  + "kalender=" + tCal + "ms filter=" + tFilter + "ms liste=" + tList + "ms gesamt="
                  + swTotal.ElapsedMilliseconds + "ms | Cache=" + _cachedAppts.Count + " gefiltert=" + visible.Count
@@ -915,11 +968,20 @@ namespace OutlookM365TodoAddIn
             var list  = new List<Outlook.AppointmentItem>();
             var range = GetAppointmentsInRange(folder, start, end);
             if (range == null) return list;
-            foreach (Outlook.AppointmentItem a in range)
+            try
             {
-                if (list.Count >= MAX_ITEMS_PER_QUERY) { Log("CollectAppointments: Abbruch bei " + MAX_ITEMS_PER_QUERY + " Items"); break; }
-                list.Add(a);
+                foreach (Outlook.AppointmentItem a in range)
+                {
+                    if (list.Count >= MAX_ITEMS_PER_QUERY)
+                    {
+                        Log("CollectAppointments: Abbruch bei " + MAX_ITEMS_PER_QUERY + " Items");
+                        ComUtil.Release(a);   // nicht übernommen
+                        break;
+                    }
+                    list.Add(a);
+                }
             }
+            finally { ComUtil.Release(range); }
             return list;
         }
 
@@ -946,9 +1008,10 @@ namespace OutlookM365TodoAddIn
             if (folder == null) return null;
             string f = "[Start] >= '" + LowerFilterBound(start).ToString("MM/dd/yyyy HH:mm", CultureInfo.InvariantCulture) + "'" +
                        " AND [End] <= '" + UpperFilterBound(end).ToString("MM/dd/yyyy HH:mm", CultureInfo.InvariantCulture) + "'";
+            Outlook.Items i = null;
             try
             {
-                var i = folder.Items;
+                i = folder.Items;
                 i.IncludeRecurrences = true;
                 i.Sort("[Start]", Type.Missing);
                 // Count ist bei IncludeRecurrences undefiniert (liefert 2147483647) — nicht verwenden;
@@ -956,6 +1019,7 @@ namespace OutlookM365TodoAddIn
                 return i.Restrict(f);
             }
             catch (Exception ex) { Log("GetAppointmentsInRange: " + f, ex); return null; }
+            finally { ComUtil.Release(i); }   // Restrict liefert eine eigene Items-Instanz
         }
 
         private static int CompareAppointments(Outlook.AppointmentItem x, Outlook.AppointmentItem y)
@@ -1229,6 +1293,8 @@ namespace OutlookM365TodoAddIn
         private void OpenAppt(Outlook.AppointmentItem appt)
         {
             if (appt == null) return;
+            var prevOpen = _openAppt;   // Dialog ist modal, ein Refresh darf diesen Termin währenddessen nicht freigeben
+            _openAppt = appt;
             try
             {
                 if (appt.IsRecurring)
@@ -1252,7 +1318,29 @@ namespace OutlookM365TodoAddIn
             {
                 MessageBox.Show("Termin öffnen: " + ex.Message, "AddIn-Fehler");
             }
+            finally { _openAppt = prevOpen; }
             SafeInvalidateAndRefresh("nach Dialog");
+        }
+
+        private bool IsInUse(Outlook.AppointmentItem a)
+            => ReferenceEquals(a, _contextMenuAppt) || ReferenceEquals(a, _openAppt);
+
+        // Abgelösten Cache freigeben; Termine in Gebrauch (Kontextmenü, Öffnen/Löschen-Dialog) zurückstellen.
+        private void ReleaseReplaced(List<Outlook.AppointmentItem> old)
+        {
+            foreach (var a in old)
+            {
+                if (IsInUse(a)) _deferredRelease.Add(a);
+                else ComUtil.Release(a);
+            }
+            // früher zurückgestellte Termine, die inzwischen frei sind
+            for (int n = _deferredRelease.Count - 1; n >= 0; n--)
+            {
+                if (IsInUse(_deferredRelease[n])) continue;
+                var a = _deferredRelease[n];
+                _deferredRelease.RemoveAt(n);
+                ComUtil.Release(a);
+            }
         }
 
         private void SafeInvalidateAndRefresh(string trigger)
@@ -1282,6 +1370,7 @@ namespace OutlookM365TodoAddIn
             {
                 MessageBox.Show("Reply All: " + ex.Message, "AddIn-Fehler");
             }
+            finally { _contextMenuAppt = null; }   // Termin nicht länger festhalten (Freigabe beim nächsten Refresh)
         }
 
         private void mnuItemDeleteAppointment_Click(object sender, EventArgs e)

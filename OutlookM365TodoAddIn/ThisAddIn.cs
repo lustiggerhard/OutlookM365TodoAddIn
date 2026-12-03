@@ -2,9 +2,14 @@
  * @file    ThisAddIn.cs
  * @brief   VSTO Add-In Einstiegspunkt.
  * @author  Gerhard Lustig <gerhard@lustig.at>
- * @version 1.11.0
+ * @version 1.12.0
  * @date    2026-12-03
  * @history
+ *   1.12.0 2026-12-03  Best-Practice-Review (COM-Events/Shutdown):
+ *                      - Alle von Outlook aufgerufenen Event-Handler (Deactivate, VisibleChanged, Quit,
+ *                        Activate, ItemAdd/Change/Remove, SizeChanged) fangen Exceptions ab und loggen sie.
+ *                      - Shutdown hängt alle Handler ab (Items, Explorer, Quit, VisibleChanged, SizeChanged),
+ *                        entsorgt die Timer und gibt Items/Folder/Explorer per ComUtil frei.
  *   1.11.0 2026-12-03  Fehlerbereinigung nach Code-Review:
  *                      - Kalender-Events (ItemAdd/Change/Remove) für alle Stores, die auch die Terminliste
  *                        liest (Einstellung Accounts), nicht nur für den Default-Store.
@@ -276,9 +281,13 @@ namespace OutlookM365TodoAddIn
 
         private void ScheduleItemRefresh()
         {
-            if (_isShuttingDown || _itemEventTimer == null) return;
-            _itemEventTimer.Stop();
-            _itemEventTimer.Start();
+            try
+            {
+                if (_isShuttingDown || _itemEventTimer == null) return;
+                _itemEventTimer.Stop();
+                _itemEventTimer.Start();
+            }
+            catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.ScheduleItemRefresh", ex); }
         }
 
         // Terminliste neu laden; COM-Fehler dürfen nicht unbehandelt in die Outlook-Message-Loop.
@@ -323,7 +332,7 @@ namespace OutlookM365TodoAddIn
                 if (ToDoTaskPane.Visible != shouldBeVisible)
                     ToDoTaskPane.Visible = shouldBeVisible;
             }
-            catch { }
+            catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.Explorer_Activate", ex); }
         }
 
         private void Application_Quit()
@@ -331,43 +340,114 @@ namespace OutlookM365TodoAddIn
             // Visible-State einfrieren — VSTO-Cleanup löst danach VisibleChanged aus,
             // das darf den gespeicherten Wert nicht überschreiben.
             _isShuttingDown = true;
-            if (_taskPaneCreated && ToDoTaskPane != null)
-                Properties.Settings.Default.Visible = ToDoTaskPane.Visible;
-            Properties.Settings.Default.Save();
+            try
+            {
+                if (_taskPaneCreated && ToDoTaskPane != null)
+                    Properties.Settings.Default.Visible = ToDoTaskPane.Visible;
+                Properties.Settings.Default.Save();
+            }
+            catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.Application_Quit", ex); }
         }
 
         private void appControl_SizeChanged(object sender, EventArgs e)
         {
-            _widthTimer.Stop();
-            _widthTimer.Start();
+            try
+            {
+                if (_widthTimer == null) return;
+                _widthTimer.Stop();
+                _widthTimer.Start();
+            }
+            catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.appControl_SizeChanged", ex); }
         }
 
         private void ToDoTaskPane_VisibleChanged(object sender, EventArgs e)
         {
-            if (_isShuttingDown) return;
-            if (_taskPaneCreated && ToDoTaskPane != null)
-                Properties.Settings.Default.Visible = ToDoTaskPane.Visible;
-            SyncRibbonToggle();
+            try
+            {
+                if (_isShuttingDown) return;
+                if (_taskPaneCreated && ToDoTaskPane != null)
+                    Properties.Settings.Default.Visible = ToDoTaskPane.Visible;
+                SyncRibbonToggle();
+            }
+            catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.ToDoTaskPane_VisibleChanged", ex); }
         }
 
         private void ThisAddIn_Deactivate()
         {
-            if (_isShuttingDown) return;
-            if (_taskPaneCreated && ToDoTaskPane != null)
-                Properties.Settings.Default.Visible = ToDoTaskPane.Visible;
-            Properties.Settings.Default.Save();
+            try
+            {
+                if (_isShuttingDown) return;
+                if (_taskPaneCreated && ToDoTaskPane != null)
+                    Properties.Settings.Default.Visible = ToDoTaskPane.Visible;
+                Properties.Settings.Default.Save();
+            }
+            catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.ThisAddIn_Deactivate", ex); }
         }
 
         private void ThisAddIn_Shutdown(object sender, System.EventArgs e)
         {
+            // Erst alle Handler abhängen, damit Outlook beim Herunterfahren nichts mehr zustellt.
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
-            if (_refreshTimer != null) { _refreshTimer.Stop(); _refreshTimer.Dispose(); }
-            if (_widthTimer != null) { _widthTimer.Stop(); _widthTimer.Dispose(); }
-            if (_itemEventTimer != null) { _itemEventTimer.Stop(); _itemEventTimer.Dispose(); }
+            DisposeTimer(ref _refreshTimer);
+            DisposeTimer(ref _widthTimer);
+            DisposeTimer(ref _itemEventTimer);
+            UnhookOutlookEvents();
+            try { if (ToDoTaskPane != null) ToDoTaskPane.VisibleChanged -= ToDoTaskPane_VisibleChanged; }
+            catch (Exception ex) { AppointmentsControl.Log("ThisAddIn_Shutdown: VisibleChanged", ex); }
+            try { if (AppControl != null) AppControl.SizeChanged -= appControl_SizeChanged; }
+            catch (Exception ex) { AppointmentsControl.Log("ThisAddIn_Shutdown: SizeChanged", ex); }
+
             // Application_Quit hat bereits den korrekten Visible-Wert gespeichert —
             // kein Save() mehr wenn über Quit gefahren, sonst überschreibt VSTO-State den echten Wert.
             if (!_isShuttingDown)
-                Properties.Settings.Default.Save();
+            {
+                try { Properties.Settings.Default.Save(); }
+                catch (Exception ex) { AppointmentsControl.Log("ThisAddIn_Shutdown: Save", ex); }
+            }
+        }
+
+        private static void DisposeTimer(ref System.Windows.Forms.Timer timer)
+        {
+            if (timer == null) return;
+            try { timer.Stop(); timer.Dispose(); }
+            catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.DisposeTimer", ex); }
+            timer = null;
+        }
+
+        // Outlook-Events abhängen und die dafür gehaltenen COM-Objekte freigeben.
+        private void UnhookOutlookEvents()
+        {
+            for (int n = 0; n < _calItemsList.Count; n++)
+            {
+                try
+                {
+                    var ev = (Outlook.ItemsEvents_Event)_calItemsList[n];
+                    ev.ItemAdd    -= CalItems_ItemAddOrChange;
+                    ev.ItemChange -= CalItems_ItemAddOrChange;
+                    ev.ItemRemove -= CalItems_ItemRemove;
+                }
+                catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.UnhookOutlookEvents: Items", ex); }
+            }
+            ComUtil.ReleaseAll(_calItemsList);
+            ComUtil.ReleaseAll(_calFolders);
+            _calItemsList.Clear();
+            _calFolders.Clear();
+
+            try { ((Outlook.ApplicationEvents_11_Event)this.Application).Quit -= Application_Quit; }
+            catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.UnhookOutlookEvents: Quit", ex); }
+
+            if (_explorer != null)
+            {
+                try
+                {
+                    var ev = (Outlook.ExplorerEvents_10_Event)_explorer;
+                    ev.Deactivate -= ThisAddIn_Deactivate;
+                    ev.Activate   -= Explorer_Activate;
+                }
+                catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.UnhookOutlookEvents: Explorer", ex); }
+                ComUtil.Release(_explorer);
+                _explorer = null;
+            }
         }
 
         private void AddRegistryNotification()
