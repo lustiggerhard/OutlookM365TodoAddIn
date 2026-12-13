@@ -2,9 +2,12 @@
 :: @file       build.cmd
 :: @brief      Build + ClickOnce-Publish (Release) fuer OutlookM365TodoAddIn
 :: @author     Gerhard Lustig <gerhard@lustig.at>
-:: @version    1.5.2
-:: @date       2026-12-03
+:: @version    1.6.0
+:: @date       2026-12-13
 :: @history
+::   1.6.0 (2026-12-13) - Zweites Deploy-Ziel PUBDIR2 = D:\OutlookM365TodoAddIn (zusaetzliche
+::                        ClickOnce-Kopie neben PUBDIR); alte Versionsordner-Bereinigung prueft
+::                        jetzt auch dieses Verzeichnis.
 ::   1.5.2 (2026-12-03) - ApplicationVersion wird vor pre-build.bat hochgezaehlt: der Commit enthaelt
 ::                        damit die Versionsnummer des gebauten Stands, und git push (post-publish.bat)
 ::                        liefert nicht mehr die Version des Vorgaengerbuilds
@@ -26,6 +29,7 @@ setlocal EnableExtensions
 set "PROJDIR=%~dp0"
 set "CSPROJ=%PROJDIR%OutlookM365TodoAddIn.csproj"
 set "PUBDIR=D:\temp\publish-m365"
+set "PUBDIR2=D:\OutlookM365TodoAddIn"
 
 :: MSBuild ueber vswhere finden (VS 2017+ Standardpfad des Installers)
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -68,9 +72,16 @@ if errorlevel 8 (
     exit /b 1
 )
 
+:: app.publish zusaetzlich nach PUBDIR2 kopieren (zweites Deploy-Ziel)
+robocopy "%PROJDIR%bin\Release\app.publish" "%PUBDIR2%" /E /R:2 /W:2 /NP /NFL /NDL /NJH
+if errorlevel 8 (
+    echo [build] FEHLER: Kopieren nach %PUBDIR2% fehlgeschlagen.
+    exit /b 1
+)
+
 :: Alte Versionsordner loeschen; nur wenn der Ordner der aktuellen Version im jeweiligen Verzeichnis existiert
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$x=Get-Content -Raw -Encoding UTF8 '%CSPROJ%'; $m=[regex]::Match($x,'<ApplicationVersion>([\d\.]+)</ApplicationVersion>'); if(-not $m.Success){ Write-Host '[build] FEHLER: ApplicationVersion nicht gefunden'; exit 1 }; $cur='OutlookM365TodoAddIn_' + $m.Groups[1].Value.Replace('.','_'); foreach($d in @('%PROJDIR%bin\Release\app.publish\Application Files','%PUBDIR%\Application Files')){ if(-not (Test-Path -LiteralPath (Join-Path $d $cur))){ Write-Host ('[build] FEHLER: ' + $cur + ' fehlt in ' + $d + ' - nichts geloescht'); exit 1 }; Get-ChildItem -LiteralPath $d -Directory -Filter 'OutlookM365TodoAddIn_*' | Where-Object { $_.Name -ne $cur } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force; Write-Host ('[build] Geloescht: ' + $_.FullName) } }"
+  "$x=Get-Content -Raw -Encoding UTF8 '%CSPROJ%'; $m=[regex]::Match($x,'<ApplicationVersion>([\d\.]+)</ApplicationVersion>'); if(-not $m.Success){ Write-Host '[build] FEHLER: ApplicationVersion nicht gefunden'; exit 1 }; $cur='OutlookM365TodoAddIn_' + $m.Groups[1].Value.Replace('.','_'); foreach($d in @('%PROJDIR%bin\Release\app.publish\Application Files','%PUBDIR%\Application Files','%PUBDIR2%\Application Files')){ if(-not (Test-Path -LiteralPath (Join-Path $d $cur))){ Write-Host ('[build] FEHLER: ' + $cur + ' fehlt in ' + $d + ' - nichts geloescht'); exit 1 }; Get-ChildItem -LiteralPath $d -Directory -Filter 'OutlookM365TodoAddIn_*' | Where-Object { $_.Name -ne $cur } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force; Write-Host ('[build] Geloescht: ' + $_.FullName) } }"
 if errorlevel 1 exit /b 1
 
 :: Add-in im klassischen Outlook registrieren (HKCU\...\Outlook\Addins\OutlookM365TodoAddIn)
@@ -84,5 +95,5 @@ if errorlevel 1 (
 call "%PROJDIR%post-publish.bat" "%PROJDIR%."
 if errorlevel 1 echo [build] WARNUNG: git push fehlgeschlagen - Build und Registrierung sind trotzdem fertig.
 
-echo [build] OK - Release gebaut, nach %PUBDIR%\ veroeffentlicht und in Outlook registriert.
+echo [build] OK - Release gebaut, nach %PUBDIR%\ und %PUBDIR2%\ veroeffentlicht und in Outlook registriert.
 exit /b 0
