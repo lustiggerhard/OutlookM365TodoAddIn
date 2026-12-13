@@ -2,9 +2,12 @@
  * @file    AppointmentsControl.cs
  * @brief   UserControl: Monatskalender + Terminliste.
  * @author  Gerhard Lustig <gerhard@lustig.at>
- * @version 2.17.0
- * @date    2026-12-03
+ * @version 2.18.0
+ * @date    2026-12-13
  * @history
+ *   2.18.0 2026-12-13  Monatskalender an den Datumsnavigator des neuen Outlook angeglichen:
+ *                      Wochentag-Köpfe GROSS (MO/DI/MI/DO/FR/SA/SO statt Mo/Di/Mi/Do/Fr/Sa/So),
+ *                      KW-Spaltenkopf "#" statt "KW".
  *   2.17.0 2026-12-03  COM-Objekte freigeben (ComUtil, Best-Practice-Review):
  *                      - Termin-Cache: der abgelöste Cache wird nach dem Neuaufbau der Liste freigegeben
  *                        (nicht davor: die alten Zeilen halten noch Verweise). InvalidateAndRefresh setzt
@@ -628,9 +631,9 @@ namespace OutlookM365TodoAddIn
 
             // Zeile 1: KW-Header + Tagesnamen
             _calKWLabels = new Label[7];
-            _calKWLabels[0] = CalKWLbl("KW");
+            _calKWLabels[0] = CalKWLbl("#");
             tbl.Controls.Add(_calKWLabels[0], 0, 1);
-            string[] dn = { "Mo", "Di", "Mi", "Do", "Fr", "Sa", "So" };
+            string[] dn = { "MO", "DI", "MI", "DO", "FR", "SA", "SO" };
             for (int d = 0; d < 7; d++)
                 tbl.Controls.Add(CalLbl(dn[d], _fontHdr, SystemColors.ControlText), d + 1, 1);
 
