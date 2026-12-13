@@ -2,9 +2,11 @@
 :: @file       build.cmd
 :: @brief      Build + ClickOnce-Publish (Release) fuer OutlookM365TodoAddIn
 :: @author     Gerhard Lustig <gerhard@lustig.at>
-:: @version    1.6.0
+:: @version    1.6.1
 :: @date       2026-12-13
 :: @history
+::   1.6.1 (2026-12-13) - "pause" am Ende wieder eingefuehrt (siehe 1.5.0 "entfernt") - Fenster bleibt
+::                        nach erfolgreichem Build offen, bis eine Taste gedrueckt wird.
 ::   1.6.0 (2026-12-13) - Zweites Deploy-Ziel PUBDIR2 = D:\OutlookM365TodoAddIn (zusaetzliche
 ::                        ClickOnce-Kopie neben PUBDIR); alte Versionsordner-Bereinigung prueft
 ::                        jetzt auch dieses Verzeichnis.
@@ -96,6 +98,5 @@ call "%PROJDIR%post-publish.bat" "%PROJDIR%."
 if errorlevel 1 echo [build] WARNUNG: git push fehlgeschlagen - Build und Registrierung sind trotzdem fertig.
 
 echo [build] OK - Release gebaut, nach %PUBDIR%\ und %PUBDIR2%\ veroeffentlicht und in Outlook registriert.
-exit /b 0
-
 pause
+exit /b 0
