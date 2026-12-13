@@ -97,3 +97,5 @@ if errorlevel 1 echo [build] WARNUNG: git push fehlgeschlagen - Build und Regist
 
 echo [build] OK - Release gebaut, nach %PUBDIR%\ und %PUBDIR2%\ veroeffentlicht und in Outlook registriert.
 exit /b 0
+
+pause
