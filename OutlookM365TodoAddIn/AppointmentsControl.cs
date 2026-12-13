@@ -2,9 +2,18 @@
  * @file    AppointmentsControl.cs
  * @brief   UserControl: Monatskalender + Terminliste.
  * @author  Gerhard Lustig <gerhard@lustig.at>
- * @version 2.23.0
+ * @version 2.24.0
  * @date    2026-12-13
  * @history
+ *   2.24.0 2026-12-13  Bugfix (live in Outlook aufgetreten): KW-Spalte brach zweistellige Zahlen
+ *                      ("49" usw.) Ziffer für Ziffer um und lief optisch über mehrere Zeilen
+ *                      hinweg ineinander. Ursache: 30px Spaltenbreite minus 8px rechtem Padding
+ *                      (aus 2.23.0) ließ bei 8,5pt nur noch ~1px Luft für zweistellige Zahlen —
+ *                      zu knapp, je nach Schrift-Metrik/DPI kippte es in Zeilenumbruch. Fix:
+ *                      Spaltenbreite 30→36px (KW_COL_WIDTH-Konstante, auch vom "<"-Button
+ *                      verwendet), Padding 8→6px, zusätzlich AutoEllipsis=true auf CalKWLbl als
+ *                      Sicherheitsnetz (erzwingt eine einzelne Zeile, kürzt nötigenfalls mit "…",
+ *                      bricht aber nie mehr um).
  *   2.23.0 2026-12-13  Wochennummern-Spalte (CalKWLbl: "#"-Header + 49/50/.../1) sitzt wegen
  *                      TextAlign=MiddleCenter+Dock=Fill zu nahe an der selbst gezeichneten rechten
  *                      Trennlinie — im nativen Outlook-Datumsnavigator ist dort deutlich mehr Abstand.
@@ -344,6 +353,10 @@ namespace OutlookM365TodoAddIn
         private const int SEP_ABOVE = 16;          // Abstand Kalender → Linie
         private const int SEP_BELOW = 16;          // Abstand Linie → erster Listeneintrag
         private const int SEP_INSET = 4;           // Einzug der Linie links/rechts
+        // War 30: bei 8,5pt + 8px rechtem Innenabstand blieben nur ~1px Luft für zweistellige
+        // Wochennummern ("88" ≈ 21px bei Microsoft Sans Serif) → Label brach einzelne Ziffern
+        // um und lief dadurch optisch in die Nachbarzeilen hinein (Bug vom 2026-12-13).
+        private const int KW_COL_WIDTH = 36;       // Breite KW-Spalte (Tabelle + "<"-Button)
         private static readonly Color _sepColor = Color.Black;
 
         // Abstand Datums-Text → erster Termin des Tages (px)
@@ -667,7 +680,7 @@ namespace OutlookM365TodoAddIn
 
             var btnPrev = CalNavBtn("<", () => NavigateMonth(-1));
             btnPrev.Dock  = DockStyle.Left;
-            btnPrev.Width = 30;                      // wie KW-Spalte (Spalte 0 der Tabelle)
+            btnPrev.Width = KW_COL_WIDTH;              // wie KW-Spalte (Spalte 0 der Tabelle)
             navRow.Controls.Add(btnPrev);
 
             var btnNext = CalNavBtn(">", () => NavigateMonth(1));
@@ -700,7 +713,7 @@ namespace OutlookM365TodoAddIn
                 Padding = new Padding(2), Margin = new Padding(0),
                 CellBorderStyle = TableLayoutPanelCellBorderStyle.None
             };
-            tbl.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 30));
+            tbl.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, KW_COL_WIDTH));
             for (int i = 0; i < 7; i++)
                 tbl.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / 7));
             tbl.RowStyles.Add(new RowStyle(SizeType.Absolute, hdrRowH));
@@ -916,7 +929,11 @@ namespace OutlookM365TodoAddIn
                 Margin    = new Padding(0),
                 // Rechts auffüllen: zentrierter Text rutscht dadurch von der Trennlinie weg nach links,
                 // wie im nativen Outlook-Datumsnavigator (dort deutlicher Abstand Zahl → Trennlinie).
-                Padding   = new Padding(0, 0, 8, 0)
+                Padding   = new Padding(0, 0, 6, 0),
+                // Sicherheitsnetz: Label würde bei zu wenig Breite sonst Ziffer für Ziffer umbrechen
+                // und optisch in die Nachbarzeile hineinlaufen (siehe KW_COL_WIDTH) — AutoEllipsis
+                // erzwingt stattdessen eine einzelne Zeile (nötigenfalls mit "…" gekürzt).
+                AutoEllipsis = true
             };
             lbl.Paint += (s, pe) =>
             {
