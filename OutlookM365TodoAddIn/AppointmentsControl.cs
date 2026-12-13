@@ -2,9 +2,52 @@
  * @file    AppointmentsControl.cs
  * @brief   UserControl: Monatskalender + Terminliste.
  * @author  Gerhard Lustig <gerhard@lustig.at>
- * @version 2.18.0
+ * @version 2.22.0
  * @date    2026-12-13
  * @history
+ *   2.22.0 2026-12-13  Monatstitel exakt mittig zwischen "<" und ">" wie im nativen Outlook-
+ *                      Datumsnavigator: Navigationszeile ist jetzt ein eigenes Panel (navRow,
+ *                      Dock=Top) statt Zeile 0 der TableLayoutPanel — "<" Dock=Left (30px, wie
+ *                      KW-Spalte), ">" Dock=Right (Breite = aktuelle Tagesspaltenbreite, bei
+ *                      Resize neu berechnet), _calMonthLbl Dock=Fill dazwischen zentriert den Titel
+ *                      unabhängig vom Home-Symbol. Home-Symbol (_calNavHome) belegt keine eigene
+ *                      Spalte mehr, sondern schwebt als zuletzt hinzugefügtes Control über dem Titel,
+ *                      Position wird im selben Resize-Handler links neben ">" nachgeführt.
+ *                      TableLayoutPanel tbl verliert dadurch Zeile 0 (RowCount 8 → 7, KW-Header wird
+ *                      neue Zeile 0, Tageszeilen 1–6 statt 2–7); panelCalendar.Height-Summe (navH +
+ *                      hdrRowH + 6·rowH + Rand + sep.Height) unverändert, nur navH kommt jetzt von
+ *                      navRow.Height statt einer Tabellenzeile. NavigateMonth/CalDay_Click unverändert.
+ *   2.21.0 2026-12-13  KW-Spalte (CalKWLbl: "#"-Header + Wochennummern 49/50/.../1) von
+ *                      SystemColors.GrayText auf SystemColors.ControlText umgefärbt — Pixelvergleich
+ *                      mit dem nativen Outlook-Datumsnavigator zeigte dort identisch dunkle Farbe für
+ *                      Wochentag-Köpfe UND Wochennummern (Graustufen-Minimum je 58), bei uns waren die
+ *                      Wochennummern mit GrayText (RGB 109,109,109) deutlich heller als die MO/DI/…-
+ *                      Köpfe (ControlText, RGB 0,0,0). Per Bitmap-Rendervergleich bestätigt: neue Farbe
+ *                      jetzt sichtbar schwarz statt grau. Trennlinie rechts der Spalte (LightGray)
+ *                      unverändert. Buchstabenabstand MO/DI geprüft (Lücke/Großbuchstabenhöhe nativ
+ *                      ≈0,235 vs. unsere ≈0,267) — minimaler, kaum wahrnehmbarer Unterschied, reine
+ *                      Charakteristik von "Segoe UI Variable Text" ohne risikoarme Korrektur über
+ *                      WinForms-Label-Properties; nicht geändert.
+ *   2.20.0 2026-12-13  Monatskalender-Schrift vergrößert: Rückmeldung "Schrift wirkt klein" nach dem
+ *                      Wechsel auf "Segoe UI Variable Text" (2.19.0). Bitmap-Messung (GDI+, 34pt für
+ *                      pixelgenauen Vergleich ohne Rundungsrauschen) zeigt: Ziffern-/Großbuchstaben-
+ *                      höhe von "Segoe UI Variable Text" ist bei gleicher Punktgröße nicht kleiner
+ *                      als bei klassischem "Segoe UI" (Verhältnis ~1,0, teils sogar etwas größer) —
+ *                      der Eindruck kommt also nicht von einer kleineren Schriftmetrik. Trotzdem auf
+ *                      Nutzer-Feedback hin angehoben: _fontBold/_fontHdr/_fontDay 8,5 → 9,5pt,
+ *                      _fontKW proportional 7,5 → 8,5pt. rowH/navH/hdrRowH in InitCalendarControls()
+ *                      hängen bereits dynamisch von Font.Height ab und wachsen automatisch mit;
+ *                      panelCalendar.Height-Berechnung bleibt formelbasiert, kein Abschneiden.
+ *   2.19.0 2026-12-13  Monatskalender-Schrift korrigiert: Zielschrift "Segoe UI Web (West European)"
+ *                      existiert nicht mehr und war auf diesem Rechner nicht installiert — Fallback
+ *                      griff lautlos auf normales "Segoe UI" zurück. Jetzt "Segoe UI Variable Text"
+ *                      (echte Schrift des Datumsnavigators im neuen Outlook/Fluent-UI), mit Fallback
+ *                      auf "Segoe UI". Per Bitmap-Rendervergleich geprüft: "Segoe UI Variable Text"
+ *                      mit FontStyle.Bold (synthetisch fett) trifft Rundung/Strichstärke des Monats-
+ *                      titels im Original besser als "Segoe UI" Bold oder die echte "…Semibold"-
+ *                      Family (zu dünn). Die "…Semibold/…Display/…Small"-Varianten werden von GDI
+ *                      z. T. auf 32 Zeichen gekappt registriert — "Segoe UI Variable Text" bleibt
+ *                      darunter und wurde deshalb der "…Display/…Small"-Variante vorgezogen.
  *   2.18.0 2026-12-13  Monatskalender an den Datumsnavigator des neuen Outlook angeglichen:
  *                      Wochentag-Köpfe GROSS (MO/DI/MI/DO/FR/SA/SO statt Mo/Di/Mi/Do/Fr/Sa/So),
  *                      KW-Spaltenkopf "#" statt "KW".
@@ -418,24 +461,26 @@ namespace OutlookM365TodoAddIn
         {
             var ff    = Font.FontFamily;
             var ffCal = GetCalendarFontFamily();     // Monatskalender: Schrift wie Outlook-Datumsnavigator
-            _fontBold   = new Font(ffCal, 8.5f, FontStyle.Bold);
-            _fontHdr    = new Font(ffCal, 8.5f, FontStyle.Regular);
-            _fontDay    = new Font(ffCal, 8.5f, FontStyle.Regular);
-            _fontKW     = new Font(ff, 7.5f, FontStyle.Regular);
+            _fontBold   = new Font(ffCal, 9.5f, FontStyle.Bold);
+            _fontHdr    = new Font(ffCal, 9.5f, FontStyle.Regular);
+            _fontDay    = new Font(ffCal, 9.5f, FontStyle.Regular);
+            _fontKW     = new Font(ff, 8.5f, FontStyle.Regular);
             _fontSmall  = new Font(ff, 8.0f, FontStyle.Regular);
             _fontItalic = new Font(ff, 6.5f, FontStyle.Italic);
             _fontEmoji  = new Font("Segoe UI Emoji", 7.5f, FontStyle.Regular);
             _fontListHdr = new Font(ff, 8.5f, FontStyle.Regular);
         }
 
-        // "Segoe UI Web (West European)" wenn installiert, sonst "Segoe UI".
+        // "Segoe UI Variable Text" (Schrift des Datumsnavigators im neuen Outlook) wenn installiert,
+        // sonst "Segoe UI". "Segoe UI Web (West European)" gibt es nicht mehr — frühere Zielschrift,
+        // auf diesem Rechner nicht installiert, Fallback griff lautlos auf "Segoe UI" zurück.
         private static FontFamily GetCalendarFontFamily()
         {
             try
             {
                 using (var installed = new InstalledFontCollection())
                     foreach (var f in installed.Families)
-                        if (string.Equals(f.Name, "Segoe UI Web (West European)", StringComparison.OrdinalIgnoreCase))
+                        if (string.Equals(f.Name, "Segoe UI Variable Text", StringComparison.OrdinalIgnoreCase))
                             return new FontFamily(f.Name);
             }
             catch { /* Fallback unten */ }
@@ -600,49 +645,75 @@ namespace OutlookM365TodoAddIn
         private void InitCalendarControls()
         {
             int rowH    = _fontDay.Height + 13;     // Tageszeilen
-            int navH    = _fontBold.Height + 6;     // Zeile 0: Monat + Navigation
-            int hdrRowH = _fontHdr.Height + 4;      // Zeile 1: Wochentag-Köpfe
+            int navH    = _fontBold.Height + 6;     // Navigationszeile: Monat + Pfeile
+            int hdrRowH = _fontHdr.Height + 4;      // Zeile 0 der Tabelle: Wochentag-Köpfe
+
+            // Navigationszeile als eigenes Panel (Dock=Top) statt Tabellenzeile: nur so lässt sich
+            // der Monatstitel exakt mittig zwischen "<" und ">" zentrieren (Dock=Fill zwischen zwei
+            // Dock=Left/Right-Buttons), unabhängig vom Home-Symbol, das als schwebendes Control
+            // darüber liegt, statt eine eigene Spalte zu belegen (vgl. nativer Outlook-Datumsnavigator,
+            // der kein Home-Symbol hat und den Titel über die volle Breite zentriert).
+            var navRow = new Panel { Dock = DockStyle.Top, Height = navH, BackColor = _paneBg, Margin = new Padding(0) };
+
+            _calMonthLbl = new Label { Font = _fontBold, TextAlign = ContentAlignment.MiddleCenter, Dock = DockStyle.Fill, Margin = new Padding(0) };
+            navRow.Controls.Add(_calMonthLbl);
+
+            var btnPrev = CalNavBtn("<", () => NavigateMonth(-1));
+            btnPrev.Dock  = DockStyle.Left;
+            btnPrev.Width = 30;                      // wie KW-Spalte (Spalte 0 der Tabelle)
+            navRow.Controls.Add(btnPrev);
+
+            var btnNext = CalNavBtn(">", () => NavigateMonth(1));
+            btnNext.Dock  = DockStyle.Right;
+            btnNext.Width = 40;                      // Startwert, Resize-Handler unten korrigiert auf Tagesspaltenbreite
+            navRow.Controls.Add(btnNext);
+
+            _calNavHome = CalNavBtn("⌂", () => { _selectedDate = DateTime.Today; _calendarMonth = new DateTime(DateTime.Today.Year, DateTime.Today.Month, 1); SafeRetrieve("Heute"); });
+            _calNavHome.Dock = DockStyle.None;
+            _calNavHome.Size = new Size(20, navH);
+            navRow.Controls.Add(_calNavHome);         // zuletzt hinzugefügt: schwebt über _calMonthLbl
+
+            // ">"-Button + Home-Symbol müssen über der "SO"-Spalte bzw. links davon bleiben — deren
+            // Breite hängt von der tatsächlichen (prozentualen) Tagesspaltenbreite der Haupttabelle ab,
+            // die sich mit der Breite des Kalenderbereichs mitverändert. Bei jeder Größenänderung neu
+            // berechnen, Werte beim Einrichten einmal direkt anwenden.
+            EventHandler layoutNavRow = (s, e) =>
+            {
+                int dayW = Math.Max(20, (navRow.ClientSize.Width - btnPrev.Width) / 7);
+                btnNext.Width    = dayW;
+                _calNavHome.Left = navRow.ClientSize.Width - dayW - _calNavHome.Width - 2;
+                _calNavHome.Top  = (navRow.ClientSize.Height - _calNavHome.Height) / 2;
+            };
+            navRow.Resize += layoutNavRow;
+            layoutNavRow(navRow, EventArgs.Empty);
 
             var tbl = new TableLayoutPanel
             {
-                Dock = DockStyle.Fill, ColumnCount = 8, RowCount = 8,
+                Dock = DockStyle.Fill, ColumnCount = 8, RowCount = 7,
                 Padding = new Padding(2), Margin = new Padding(0),
                 CellBorderStyle = TableLayoutPanelCellBorderStyle.None
             };
             tbl.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 30));
             for (int i = 0; i < 7; i++)
                 tbl.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / 7));
-            tbl.RowStyles.Add(new RowStyle(SizeType.Absolute, navH));
             tbl.RowStyles.Add(new RowStyle(SizeType.Absolute, hdrRowH));
-            for (int r = 2; r < 8; r++)
+            for (int r = 1; r < 7; r++)
                 tbl.RowStyles.Add(new RowStyle(SizeType.Absolute, rowH));
 
-            // Zeile 0: Navigation
-            tbl.Controls.Add(CalNavBtn("<", () => NavigateMonth(-1)), 0, 0);
-
-            _calMonthLbl = new Label { Font = _fontBold, TextAlign = ContentAlignment.MiddleCenter, Dock = DockStyle.Fill, Margin = new Padding(0) };
-            tbl.Controls.Add(_calMonthLbl, 1, 0);
-            tbl.SetColumnSpan(_calMonthLbl, 5);
-
-            _calNavHome = CalNavBtn("⌂", () => { _selectedDate = DateTime.Today; _calendarMonth = new DateTime(DateTime.Today.Year, DateTime.Today.Month, 1); SafeRetrieve("Heute"); });
-            tbl.Controls.Add(_calNavHome, 6, 0);
-
-            tbl.Controls.Add(CalNavBtn(">", () => NavigateMonth(1)), 7, 0);
-
-            // Zeile 1: KW-Header + Tagesnamen
+            // Zeile 0: KW-Header + Tagesnamen
             _calKWLabels = new Label[7];
             _calKWLabels[0] = CalKWLbl("#");
-            tbl.Controls.Add(_calKWLabels[0], 0, 1);
+            tbl.Controls.Add(_calKWLabels[0], 0, 0);
             string[] dn = { "MO", "DI", "MI", "DO", "FR", "SA", "SO" };
             for (int d = 0; d < 7; d++)
-                tbl.Controls.Add(CalLbl(dn[d], _fontHdr, SystemColors.ControlText), d + 1, 1);
+                tbl.Controls.Add(CalLbl(dn[d], _fontHdr, SystemColors.ControlText), d + 1, 0);
 
-            // Zeilen 2–7: KW-Labels + Tageszellen (werden in BuildCalendar() nur noch upgedated)
+            // Zeilen 1–6: KW-Labels + Tageszellen (werden in BuildCalendar() nur noch upgedated)
             _calDayCells = new Label[42];
             for (int row = 0; row < 6; row++)
             {
                 _calKWLabels[row + 1] = CalKWLbl("");
-                tbl.Controls.Add(_calKWLabels[row + 1], 0, row + 2);
+                tbl.Controls.Add(_calKWLabels[row + 1], 0, row + 1);
                 for (int col = 0; col < 7; col++)
                 {
                     var lbl = new Label
@@ -654,12 +725,13 @@ namespace OutlookM365TodoAddIn
                     lbl.Click       += CalDay_Click;
                     lbl.DoubleClick += CalDay_DblClick;
                     _calDayCells[row * 7 + col] = lbl;
-                    tbl.Controls.Add(lbl, col + 1, row + 2);
+                    tbl.Controls.Add(lbl, col + 1, row + 1);
                 }
             }
 
             // Trennlinie unten im Kalenderbereich (Dock=Bottom). Reihenfolge: tbl (Fill) zuerst
-            // hinzufügen, sep danach — höherer Index wird zuerst gedockt, tbl füllt den Rest.
+            // hinzufügen, navRow (Top) und sep (Bottom) danach — höherer Index wird zuerst gedockt
+            // und beansprucht seinen Rand, tbl füllt den verbleibenden mittleren Bereich.
             var sep = new Panel
             {
                 Dock      = DockStyle.Bottom,
@@ -678,6 +750,7 @@ namespace OutlookM365TodoAddIn
             panelCalendar.SuspendLayout();
             panelCalendar.Height = navH + hdrRowH + 6 * rowH + 4 + sep.Height;
             panelCalendar.Controls.Add(tbl);
+            panelCalendar.Controls.Add(navRow);
             panelCalendar.Controls.Add(sep);
             panelCalendar.ResumeLayout();
         }
@@ -832,7 +905,7 @@ namespace OutlookM365TodoAddIn
                 TextAlign = ContentAlignment.MiddleCenter,
                 Dock      = DockStyle.Fill,
                 Font      = _fontKW,
-                ForeColor = SystemColors.GrayText,
+                ForeColor = SystemColors.ControlText,
                 Margin    = new Padding(0)
             };
             lbl.Paint += (s, pe) =>
