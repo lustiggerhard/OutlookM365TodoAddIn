@@ -2,9 +2,16 @@
  * @file    AppointmentsControl.cs
  * @brief   UserControl: Monatskalender + Terminliste.
  * @author  Gerhard Lustig <gerhard@lustig.at>
- * @version 2.22.0
+ * @version 2.23.0
  * @date    2026-12-13
  * @history
+ *   2.23.0 2026-12-13  Wochennummern-Spalte (CalKWLbl: "#"-Header + 49/50/.../1) sitzt wegen
+ *                      TextAlign=MiddleCenter+Dock=Fill zu nahe an der selbst gezeichneten rechten
+ *                      Trennlinie — im nativen Outlook-Datumsnavigator ist dort deutlich mehr Abstand.
+ *                      Padding(0,0,8,0) ergänzt: zentrierter Text rutscht dadurch nach links von der
+ *                      Linie weg. Per isoliertem Render-Test (eigenes WinForms-Testprojekt, Padding
+ *                      0/6/8/10 nebeneinander) geprüft, 8px gewählt — sichtbarer Abstand zur Linie,
+ *                      ohne an den linken Zellenrand zu stoßen.
  *   2.22.0 2026-12-13  Monatstitel exakt mittig zwischen "<" und ">" wie im nativen Outlook-
  *                      Datumsnavigator: Navigationszeile ist jetzt ein eigenes Panel (navRow,
  *                      Dock=Top) statt Zeile 0 der TableLayoutPanel — "<" Dock=Left (30px, wie
@@ -906,7 +913,10 @@ namespace OutlookM365TodoAddIn
                 Dock      = DockStyle.Fill,
                 Font      = _fontKW,
                 ForeColor = SystemColors.ControlText,
-                Margin    = new Padding(0)
+                Margin    = new Padding(0),
+                // Rechts auffüllen: zentrierter Text rutscht dadurch von der Trennlinie weg nach links,
+                // wie im nativen Outlook-Datumsnavigator (dort deutlicher Abstand Zahl → Trennlinie).
+                Padding   = new Padding(0, 0, 8, 0)
             };
             lbl.Paint += (s, pe) =>
             {
