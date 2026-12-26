@@ -8,7 +8,7 @@
  *   1.12.1 2026-12-26  Start ohne Outlook-Fenster (z. B. per COM-Skript gestartet):
  *                      - CreateTaskPane gibt bei fehlendem ActiveExplorer nicht mehr mit MessageBox auf,
  *                        sondern wartet auf Application.Explorers.NewExplorer und legt das Pane an,
- *                        sobald das erste Fenster erscheint (WaitForExplorer/Explorers_NewExplorer).
+ *                        sobald das erste Fenster ersprivate void ThisAddIn_Startup(object sender, System.EventArgs e)cheint (WaitForExplorer/Explorers_NewExplorer).
  *                      - Guard gegen doppeltes Anlegen des Panes (mehrere NewExplorer-Events/Retry-Ketten).
  *                      - Shutdown hängt NewExplorer ab und gibt Explorers frei.
  *   1.12.0 2026-12-03  Best-Practice-Review (COM-Events/Shutdown):

@@ -34,7 +34,7 @@
     <PublishUrl>C:\Users\gerhard.LUSTIG\Desktop\</PublishUrl>
     <InstallUrl />
     <TargetCulture>en</TargetCulture>
-    <ApplicationVersion>1.0.0.59</ApplicationVersion>
+    <ApplicationVersion>1.0.0.60</ApplicationVersion>
     <AutoIncrementApplicationRevision>true</AutoIncrementApplicationRevision>
     <UpdateEnabled>false</UpdateEnabled>
     <UpdateInterval>0</UpdateInterval>
@@ -247,6 +247,12 @@
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
   <!-- Include additional build rules for an Office application add-in. -->
   <Import Project="$(VSToolsPath)\OfficeTools\Microsoft.VisualStudio.Tools.Office.targets" Condition="'$(VSToolsPath)' != ''" />
+  <!-- Outlook 2612+ (ab Build 16.0.20729.20032): HKCU-Add-ins laden nur mit DWORD Consent=2 (undokumentiert,
+       MS Q&A 6100464 / OutlookOkan #63). Visual Studio legt den Add-in-Schluessel beim Build neu an und
+       verliert dabei Consent - deshalb nach dem Build (Debug und Release) wieder setzen. -->
+  <Target Name="N24SetAddInConsent" AfterTargets="Build">
+    <Exec Command="reg add &quot;HKCU\Software\Microsoft\Office\Outlook\Addins\OutlookM365TodoAddIn&quot; /v Consent /t REG_DWORD /d 2 /f" ContinueOnError="true" />
+  </Target>
   <!-- This section defines VSTO properties that describe the host-changeable project properties. -->
   <ProjectExtensions>
     <VisualStudio>
