@@ -2,18 +2,9 @@
  * @file    ThisAddIn.cs
  * @brief   VSTO Add-In Einstiegspunkt.
  * @author  Gerhard Lustig <gerhard@lustig.at>
- * @version 1.13.0
- * @date    2026-12-22
+ * @version 1.12.0
+ * @date    2026-12-03
  * @history
- *   1.13.0 2026-12-22  Pane fehlte nach dem Start / Startverzögerung:
- *                      - Settings.Visible wird nur noch in ToDoTaskPane_VisibleChanged geändert. Ausblenden
- *                        gilt erst als Benutzeraktion, wenn das Explorer-Fenster HIDE_CONFIRM_MS später noch
- *                        offen ist (_hideTimer, Explorer_Close). Quit und Deactivate lesen den Live-Wert
- *                        nicht mehr: ein von Outlook ausgeblendetes Pane wurde sonst als "aus" gespeichert.
- *                      - Kalender-Events werden erst nach dem ersten Zeichnen des Panes angehängt.
- *                      - Ausgeblendetes Pane: Kalenderänderungen/30-min-Timer laden erst beim Einblenden.
- *                      - Reloads durch Kalenderänderungen frühestens alle ITEM_REFRESH_MIN_MS.
- *                      - Log: Startphasen, Retries, Fehler beim Anlegen, Sichtbarkeitswechsel.
  *   1.12.0 2026-12-03  Best-Practice-Review (COM-Events/Shutdown):
  *                      - Alle von Outlook aufgerufenen Event-Handler (Deactivate, VisibleChanged, Quit,
  *                        Activate, ItemAdd/Change/Remove, SizeChanged) fangen Exceptions ab und loggen sie.
@@ -77,20 +68,6 @@ namespace OutlookM365TodoAddIn
         private System.Windows.Forms.Timer _refreshTimer;
         private System.Windows.Forms.Timer _widthTimer;
         private System.Windows.Forms.Timer _itemEventTimer;
-        private System.Windows.Forms.Timer _hideTimer;      // bestätigt ein Ausblenden als Benutzeraktion
-        private System.Windows.Forms.Timer _hookTimer;      // hängt die Kalender-Events nach dem ersten Zeichnen an
-        private bool _explorerClosed = false;               // Fenster mit dem Task Pane wurde geschlossen
-        private bool _refreshPending = false;               // Änderung bei ausgeblendetem Pane, beim Einblenden laden
-        private DateTime _lastRefreshUtc = DateTime.MinValue;
-
-        // So lange muss das Pane bei offenem Fenster ausgeblendet bleiben, bis "aus" gespeichert wird (ms)
-        private const int HIDE_CONFIRM_MS = 1000;
-        // Verzögerung bis zum Anhängen der Kalender-Events (ms); kürzer als der 300-ms-Timer der Erstladung
-        private const int HOOK_DELAY_MS = 50;
-        // Entprellung der Kalender-Events (ms)
-        private const int ITEM_DEBOUNCE_MS = 750;
-        // Mindestabstand zwischen zwei Reloads durch Kalender-Events (ms)
-        private const int ITEM_REFRESH_MIN_MS = 10000;
 
         // COM-Objekte, an denen Events hängen: müssen in Klassenfeldern leben,
         // sonst sammelt der GC den RCW ein und die Events feuern nicht mehr.
@@ -105,7 +82,7 @@ namespace OutlookM365TodoAddIn
         {
             try
             {
-                AppointmentsControl.Log("Startup: Settings.Visible=" + Properties.Settings.Default.Visible);
+                AppointmentsControl.Perf("Startup");
                 this.AddRegistryNotification();
                 SystemEvents.PowerModeChanged += OnPowerModeChanged;
 
@@ -184,7 +161,6 @@ namespace OutlookM365TodoAddIn
                         ScheduleTaskPaneRetry(retriesLeft, nextDelayMs);
                         return;
                     }
-                    AppointmentsControl.Log("ThisAddIn.CreateTaskPane: kein ActiveExplorer nach allen Versuchen");
                     MessageBox.Show("Error creating TaskPane: kein ActiveExplorer nach mehreren Versuchen.");
                     return;
                 }
@@ -206,15 +182,11 @@ namespace OutlookM365TodoAddIn
                 if (retriesLeft > 0)
                     ScheduleTaskPaneRetry(retriesLeft, nextDelayMs);
                 else
-                {
-                    AppointmentsControl.Log("ThisAddIn.CreateTaskPane: E_FAIL nach allen Versuchen", comExc);
                     MessageBox.Show(string.Format("Error creating TaskPane (nach allen Retries): {0}", comExc.ToString()));
-                }
                 return;
             }
             catch (Exception exc)
             {
-                AppointmentsControl.Log("ThisAddIn.CreateTaskPane", exc);
                 MessageBox.Show(string.Format("Error creating TaskPane: {0}", exc.ToString()));
                 return;
             }
@@ -223,8 +195,7 @@ namespace OutlookM365TodoAddIn
             try
             {
                 WireTaskPane(explorer);
-                AppointmentsControl.Log("CreateTaskPane: " + swPane.ElapsedMilliseconds + " ms, Visible=" + ToDoTaskPane.Visible
-                    + ", Versuche übrig: " + retriesLeft);
+                AppointmentsControl.Perf("CreateTaskPane: " + swPane.ElapsedMilliseconds + " ms (Versuche übrig: " + retriesLeft + ")");
             }
             catch (Exception exc)
             {
@@ -254,41 +225,20 @@ namespace OutlookM365TodoAddIn
             };
             this.AppControl.SizeChanged += appControl_SizeChanged;
 
-            // Ausblenden erst speichern, wenn das Fenster danach noch offen ist (sonst war es Outlook beim Schließen)
-            _hideTimer = new System.Windows.Forms.Timer { Interval = HIDE_CONFIRM_MS };
-            _hideTimer.Tick += (s, e) => ConfirmHide();
-
             _taskPaneCreated = true;
 
             // Kalender-Änderungen überwachen.
             // Entprellt: ein Sync löst viele ItemChange-Events aus — erst 750 ms nach dem
-            // letzten Event einmal neu laden, frühestens ITEM_REFRESH_MIN_MS nach dem vorigen Reload.
-            _itemEventTimer = new System.Windows.Forms.Timer { Interval = ITEM_DEBOUNCE_MS };
+            // letzten Event einmal neu laden.
+            _itemEventTimer = new System.Windows.Forms.Timer { Interval = 750 };
             _itemEventTimer.Tick += (s, e) =>
             {
                 _itemEventTimer.Stop();
                 RefreshAppControl();
             };
-            _lastRefreshUtc = DateTime.UtcNow;   // die Erstladung folgt gleich
 
             this.AppControl.SelectedDate = DateTime.Today;
-
-            // Der Durchlauf über alle Stores blockiert den UI-Thread: erst das Pane zeichnen lassen.
-            // Läuft vor der Erstladung (300 ms), damit dazwischen keine Kalenderänderung verloren geht.
-            _hookTimer = new System.Windows.Forms.Timer { Interval = HOOK_DELAY_MS };
-            _hookTimer.Tick += (s, e) =>
-            {
-                _hookTimer.Stop();
-                if (_isShuttingDown) return;
-                try
-                {
-                    var sw = System.Diagnostics.Stopwatch.StartNew();
-                    HookCalendarItems();
-                    AppointmentsControl.Log("HookCalendarItems: " + sw.ElapsedMilliseconds + " ms, " + _calItemsList.Count + " Kalender");
-                }
-                catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.HookCalendarItems", ex); }
-            };
-            _hookTimer.Start();
+            HookCalendarItems();
 
             ((Microsoft.Office.Interop.Outlook.ApplicationEvents_11_Event)this.Application).Quit
                 += Application_Quit;
@@ -296,7 +246,6 @@ namespace OutlookM365TodoAddIn
             _explorer = explorer;
             ((Outlook.ExplorerEvents_10_Event)_explorer).Deactivate += ThisAddIn_Deactivate;
             ((Outlook.ExplorerEvents_10_Event)_explorer).Activate   += Explorer_Activate;
-            ((Outlook.ExplorerEvents_10_Event)_explorer).Close      += Explorer_Close;
 
             // Auto-Refresh alle 30 Minuten
             _refreshTimer = new System.Windows.Forms.Timer { Interval = 30 * 60 * 1000 };
@@ -336,12 +285,6 @@ namespace OutlookM365TodoAddIn
             {
                 if (_isShuttingDown || _itemEventTimer == null) return;
                 _itemEventTimer.Stop();
-                double sinceLast = (DateTime.UtcNow - _lastRefreshUtc).TotalMilliseconds;
-                int wait = ITEM_DEBOUNCE_MS;
-                // sinceLast < 0: Systemuhr wurde zurückgestellt, dann nur entprellen
-                if (sinceLast >= 0 && sinceLast < ITEM_REFRESH_MIN_MS)
-                    wait = Math.Max(ITEM_DEBOUNCE_MS, (int)(ITEM_REFRESH_MIN_MS - sinceLast));
-                _itemEventTimer.Interval = wait;
                 _itemEventTimer.Start();
             }
             catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.ScheduleItemRefresh", ex); }
@@ -352,16 +295,7 @@ namespace OutlookM365TodoAddIn
         {
             try
             {
-                if (_isShuttingDown || _explorerClosed) return;
-                if (AppControl == null || !AppControl.IsHandleCreated) return;
-                if (ToDoTaskPane != null && !ToDoTaskPane.Visible)
-                {
-                    _refreshPending = true;   // nicht sichtbar: erst beim Einblenden laden
-                    return;
-                }
-                _refreshPending = false;
-                try     { AppControl.InvalidateAndRefresh("Kalenderänderung/30-min-Timer"); }
-                finally { _lastRefreshUtc = DateTime.UtcNow; }
+                if (AppControl != null && AppControl.IsHandleCreated) AppControl.InvalidateAndRefresh("Kalenderänderung/30-min-Timer");
             }
             catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.RefreshAppControl", ex); }
         }
@@ -379,7 +313,6 @@ namespace OutlookM365TodoAddIn
 
         private void ScheduleTaskPaneRetry(int retriesLeft, int delayMs)
         {
-            AppointmentsControl.Log("CreateTaskPane: nächster Versuch in " + delayMs + " ms, Versuche übrig: " + (retriesLeft - 1));
             var retryTimer = new System.Windows.Forms.Timer { Interval = delayMs };
             retryTimer.Tick += (s, ev) =>
             {
@@ -394,9 +327,7 @@ namespace OutlookM365TodoAddIn
         {
             try
             {
-                if (_isShuttingDown || !_taskPaneCreated || ToDoTaskPane == null) return;
-                // Ausblenden wird gerade bestätigt (_hideTimer): nicht sofort wieder einblenden
-                if (_hideTimer != null && _hideTimer.Enabled) return;
+                if (!_taskPaneCreated || ToDoTaskPane == null) return;
                 bool shouldBeVisible = Properties.Settings.Default.Visible;
                 if (ToDoTaskPane.Visible != shouldBeVisible)
                     ToDoTaskPane.Visible = shouldBeVisible;
@@ -404,28 +335,16 @@ namespace OutlookM365TodoAddIn
             catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.Explorer_Activate", ex); }
         }
 
-        // Das Fenster mit dem Task Pane wird geschlossen: ein Ausblenden ab jetzt kommt von Outlook.
-        private void Explorer_Close()
-        {
-            try
-            {
-                _explorerClosed = true;
-                if (_hideTimer != null) _hideTimer.Stop();
-                AppointmentsControl.Log("Explorer_Close: Settings.Visible=" + Properties.Settings.Default.Visible);
-            }
-            catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.Explorer_Close", ex); }
-        }
-
         private void Application_Quit()
         {
-            // Settings.Visible ist bereits aktuell (ToDoTaskPane_VisibleChanged). Den Live-Wert hier nicht
-            // lesen: das Fenster ist schon geschlossen und das Pane kann von Outlook ausgeblendet sein.
+            // Visible-State einfrieren — VSTO-Cleanup löst danach VisibleChanged aus,
+            // das darf den gespeicherten Wert nicht überschreiben.
             _isShuttingDown = true;
             try
             {
-                if (_hideTimer != null) _hideTimer.Stop();
+                if (_taskPaneCreated && ToDoTaskPane != null)
+                    Properties.Settings.Default.Visible = ToDoTaskPane.Visible;
                 Properties.Settings.Default.Save();
-                AppointmentsControl.Log("Application_Quit: Settings.Visible=" + Properties.Settings.Default.Visible);
             }
             catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.Application_Quit", ex); }
         }
@@ -441,42 +360,16 @@ namespace OutlookM365TodoAddIn
             catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.appControl_SizeChanged", ex); }
         }
 
-        // Einzige Stelle, die Settings.Visible ändert: Einblenden sofort, Ausblenden nach Bestätigung.
         private void ToDoTaskPane_VisibleChanged(object sender, EventArgs e)
         {
             try
             {
                 if (_isShuttingDown) return;
                 if (_taskPaneCreated && ToDoTaskPane != null)
-                {
-                    bool visible = ToDoTaskPane.Visible;
-                    AppointmentsControl.Log("VisibleChanged: Visible=" + visible + (_explorerClosed ? " (Fenster geschlossen)" : ""));
-                    if (_explorerClosed) return;
-                    _hideTimer.Stop();
-                    if (visible)
-                    {
-                        Properties.Settings.Default.Visible = true;
-                        if (_refreshPending) ScheduleItemRefresh();
-                    }
-                    else _hideTimer.Start();
-                }
+                    Properties.Settings.Default.Visible = ToDoTaskPane.Visible;
                 SyncRibbonToggle();
             }
             catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.ToDoTaskPane_VisibleChanged", ex); }
-        }
-
-        // Fenster nach HIDE_CONFIRM_MS noch offen und Pane weiterhin ausgeblendet: Benutzer hat es geschlossen.
-        private void ConfirmHide()
-        {
-            try
-            {
-                _hideTimer.Stop();
-                if (_isShuttingDown || _explorerClosed || ToDoTaskPane == null || ToDoTaskPane.Visible) return;
-                Properties.Settings.Default.Visible = false;
-                Properties.Settings.Default.Save();
-                AppointmentsControl.Log("Ausblenden gespeichert: Settings.Visible=False");
-            }
-            catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.ConfirmHide", ex); }
         }
 
         private void ThisAddIn_Deactivate()
@@ -484,6 +377,8 @@ namespace OutlookM365TodoAddIn
             try
             {
                 if (_isShuttingDown) return;
+                if (_taskPaneCreated && ToDoTaskPane != null)
+                    Properties.Settings.Default.Visible = ToDoTaskPane.Visible;
                 Properties.Settings.Default.Save();
             }
             catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.ThisAddIn_Deactivate", ex); }
@@ -496,8 +391,6 @@ namespace OutlookM365TodoAddIn
             DisposeTimer(ref _refreshTimer);
             DisposeTimer(ref _widthTimer);
             DisposeTimer(ref _itemEventTimer);
-            DisposeTimer(ref _hideTimer);
-            DisposeTimer(ref _hookTimer);
             UnhookOutlookEvents();
             try { if (ToDoTaskPane != null) ToDoTaskPane.VisibleChanged -= ToDoTaskPane_VisibleChanged; }
             catch (Exception ex) { AppointmentsControl.Log("ThisAddIn_Shutdown: VisibleChanged", ex); }
@@ -550,7 +443,6 @@ namespace OutlookM365TodoAddIn
                     var ev = (Outlook.ExplorerEvents_10_Event)_explorer;
                     ev.Deactivate -= ThisAddIn_Deactivate;
                     ev.Activate   -= Explorer_Activate;
-                    ev.Close      -= Explorer_Close;
                 }
                 catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.UnhookOutlookEvents: Explorer", ex); }
                 ComUtil.Release(_explorer);

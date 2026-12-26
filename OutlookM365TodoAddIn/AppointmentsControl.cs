@@ -2,18 +2,9 @@
  * @file    AppointmentsControl.cs
  * @brief   UserControl: Monatskalender + Terminliste.
  * @author  Gerhard Lustig <gerhard@lustig.at>
- * @version 2.27.0
- * @date    2026-12-22
+ * @version 2.26.0
+ * @date    2026-12-13
  * @history
- *   2.27.0 2026-12-22  Ladezeit verringert (Log: Läufe von 1,0 bis 5,9 s bei 53-57 Terminen):
- *                      - Neue Klasse ApptInfo: Start/End werden je Termin einmal beim Laden gelesen, die
- *                        Anzeigefelder erst, wenn der Termin tatsächlich angezeigt wird. Sortieren, Filtern
- *                        und ein Neuaufbau aus dem Cache brauchen keine COM-Zugriffe mehr.
- *                      - Fette Tage kommen aus dem Termin-Cache statt aus einer zweiten Abfrage über alle
- *                        Stores; der Cache beginnt dafür GRID_LEAD_DAYS früher. _gridCache und
- *                        READ_BUDGET_MS entfallen.
- *                      - Kategorien (Name, Farbe) werden pro Ladevorgang nur einmal abgefragt.
- *                      - Log: Erstladung und langsame Läufe mit Auslöser und Teilzeiten.
  *   2.26.0 2026-12-13  Heute-/Auswahl-Markierung im Monatskalender mit abgerundeten Ecken (4px,
  *                      wie der native Fluent-Datumsnavigator) statt eckiger Füllung: neue
  *                      RoundedLabel-Klasse (OnPaintBackground, GraphicsPath mit AddArc) statt
@@ -347,24 +338,23 @@ namespace OutlookM365TodoAddIn
         private Label[] _calDayCells;   // [0..41] = 6 Wochen × 7 Tage, row-major
 
         // Appointment-Cache — COM-Abruf nur bei Monatswechsel oder expliziter Invalidierung
-        private List<ApptInfo>                _cachedAppts   = null;
+        private List<Outlook.AppointmentItem> _cachedAppts   = null;
         private int                           _cacheYear     = -1;
         private int                           _cacheMonth    = -1;
         private DateTime                      _calendarBuilt = DateTime.MinValue;
         private DateTime                      _calendarSelBuilt = DateTime.MinValue;   // Auswahl beim letzten BuildCalendar
 
-        // Kategorien (Name → Hauptkategorie, null = unbekannt); Leerung bei jedem Laden
-        private readonly Dictionary<string, CategoryInfo> _categoryCache
-            = new Dictionary<string, CategoryInfo>(StringComparer.OrdinalIgnoreCase);
-        private bool _firstLoadLogged = false;     // Erstladung wird immer protokolliert
+        // Fette Tage pro Monatsraster (Raster-Startdatum → belegte Tage); Leerung in InvalidateAndRefresh
+        private readonly Dictionary<DateTime, HashSet<DateTime>> _gridCache
+            = new Dictionary<DateTime, HashSet<DateTime>>();
 
         private const int RANGE_PAD_DAYS = 31;     // so viele Tage vor/nach dem Zeitraum mitladen (hineinreichende Termine)
-        private const int GRID_LEAD_DAYS = 6;      // so viele Tage kann das Monatsraster vor dem Monatsersten beginnen
+        private const int READ_BUDGET_MS = 3000;   // Abbruch der Raster-Auswertung, falls Outlook ungewöhnlich langsam antwortet
         private const int SLOW_LOG_MS    = 1000;   // Abläufe über dieser Dauer werden protokolliert
 
         // Laufzeitmessung: true = jeder Aufbau wird mit Teilzeiten protokolliert (Testbuild).
         internal static readonly bool PERF_TRACE = false;
-        private string _trigger = "Start";         // Auslöser des nächsten Aufbaus (fürs Log)
+        private string _trigger = "Start";         // Auslöser des nächsten Aufbaus (nur für PERF_TRACE)
 
         // Versions-Anzeige rechts unten im Terminbereich
         private Label _lblVersion;
@@ -565,7 +555,7 @@ namespace OutlookM365TodoAddIn
                 _cachedAppts     = null;
                 _contextMenuAppt = null;
                 _openAppt        = null;
-                ComUtil.ReleaseAll(cached.Select(c => c.Item));
+                ComUtil.ReleaseAll(cached);
             }
             if (_deferredRelease.Count > 0)
             {
@@ -724,6 +714,7 @@ namespace OutlookM365TodoAddIn
             _cacheYear     = -1;
             _cacheMonth    = -1;
             _calendarBuilt = DateTime.MinValue;
+            _gridCache.Clear();
             RetrieveAppointments();
         }
 
@@ -867,7 +858,7 @@ namespace OutlookM365TodoAddIn
 
             int dow = (int)_calendarMonth.DayOfWeek;
             DateTime ws = _calendarMonth.AddDays((dow == 0) ? -6 : -(dow - 1));
-            var bold = GetBoldDates(ws);           // aus dem Termin-Cache, kein COM-Zugriff
+            var bold = GetBoldDates(ws);
 
             for (int row = 0; row < 6; row++)
             {
@@ -896,26 +887,66 @@ namespace OutlookM365TodoAddIn
         }
 
         // Belegte Tage für das 6-Wochen-Raster ab gridStart (mehrtägige Termine: jeder Tag).
-        // Quelle ist der Termin-Cache: Kalender und Auswahl zeigen immer denselben Monat, und der Cache
-        // reicht vom Rasteranfang minus RANGE_PAD_DAYS bis über das Rasterende hinaus.
+        // Gelesen werden ausschließlich Start und End — andere Eigenschaften können Outlook
+        // pro Termin lange blockieren (Messung 30.11.2026). Ergebnis wird pro Raster gecacht.
         private HashSet<DateTime> GetBoldDates(DateTime gridStart)
         {
-            var bold = new HashSet<DateTime>();
-            if (_cachedAppts == null) return bold;
-            DateTime gridEnd = gridStart.AddDays(41);
+            HashSet<DateTime> bold;
+            if (_gridCache.TryGetValue(gridStart, out bold)) return bold;
 
-            foreach (var a in _cachedAppts)
+            bold = new HashSet<DateTime>();
+            DateTime gridEnd = gridStart.AddDays(41);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            bool aborted = false;
+
+            foreach (Outlook.Store store in Globals.ThisAddIn.Application.Session.Stores)
             {
-                DateTime first = a.Start.Date;
-                // Ende exakt um Mitternacht (ganztägig o. Ä.) gehört nicht mehr zum Folgetag
-                DateTime last  = (a.End > a.Start && a.End.TimeOfDay == TimeSpan.Zero)
-                                 ? a.End.Date.AddDays(-1) : a.End.Date;
-                if (last < first) last = first;
-                if (first < gridStart) first = gridStart;
-                if (last  > gridEnd)   last  = gridEnd;
-                for (DateTime d = first; d <= last; d = d.AddDays(1))
-                    bold.Add(d);
+                if (aborted) { ComUtil.Release(store); break; }
+                Outlook.Folder cal = null;
+                List<Outlook.AppointmentItem> items = null;
+                try
+                {
+                    if (!(Accounts == null || Accounts.Count == 0 || Accounts.Contains(store.DisplayName))) continue;
+                    cal   = store.GetDefaultFolder(Outlook.OlDefaultFolders.olFolderCalendar) as Outlook.Folder;
+                    items = CollectAppointments(cal,
+                                gridStart.AddDays(-RANGE_PAD_DAYS),
+                                gridEnd.AddDays(1 + RANGE_PAD_DAYS));
+
+                    foreach (var a in items)
+                    {
+                        if (sw.ElapsedMilliseconds > READ_BUDGET_MS)
+                        {
+                            Log("GetBoldDates " + gridStart.ToString("yyyy-MM-dd") + ": Zeitbudget überschritten, Auswertung abgebrochen");
+                            aborted = true;
+                            break;
+                        }
+                        DateTime aStart = a.Start, aEnd = a.End;
+                        DateTime first  = aStart.Date;
+                        // Ende exakt um Mitternacht (ganztägig o. Ä.) gehört nicht mehr zum Folgetag
+                        DateTime last   = (aEnd > aStart && aEnd.TimeOfDay == TimeSpan.Zero)
+                                          ? aEnd.Date.AddDays(-1) : aEnd.Date;
+                        if (last < first) last = first;
+                        if (first < gridStart) first = gridStart;
+                        if (last  > gridEnd)   last  = gridEnd;
+                        for (DateTime d = first; d <= last; d = d.AddDays(1))
+                            bold.Add(d);
+                    }
+                }
+                catch (Exception ex) { Log("GetBoldDates: Store übersprungen", ex); }
+                finally
+                {
+                    // Termine, Ordner und Store werden hier nicht mehr gebraucht (nur Start/End wurden gelesen)
+                    ComUtil.ReleaseAll(items);
+                    ComUtil.Release(cal);
+                    ComUtil.Release(store);
+                }
             }
+            if (sw.ElapsedMilliseconds > SLOW_LOG_MS)
+                Log("GetBoldDates " + gridStart.ToString("yyyy-MM-dd") + ": " + sw.ElapsedMilliseconds + " ms");
+            Perf("  fette Tage " + gridStart.ToString("yyyy-MM-dd") + ": " + sw.ElapsedMilliseconds + " ms, " + bold.Count + " Tage");
+
+            // Unvollständiges Ergebnis (Zeitbudget überschritten) nicht cachen — nächster Aufbau versucht es erneut
+            if (!aborted) _gridCache[gridStart] = bold;
             return bold;
         }
 
@@ -1020,11 +1051,10 @@ namespace OutlookM365TodoAddIn
                               || _cacheYear  != _selectedDate.Year
                               || _cacheMonth != _selectedDate.Month;
 
-            List<ApptInfo> replaced = null;   // abgelöster Cache — wird nach dem Listenaufbau freigegeben
+            List<Outlook.AppointmentItem> replaced = null;   // abgelöster Cache — wird nach dem Listenaufbau freigegeben
             if (cacheStale)
             {
-                var appts = new List<ApptInfo>();
-                _categoryCache.Clear();
+                var appts = new List<Outlook.AppointmentItem>();
                 foreach (Outlook.Store store in Globals.ThisAddIn.Application.Session.Stores)
                 {
                     Outlook.Folder cal = null;
@@ -1032,7 +1062,7 @@ namespace OutlookM365TodoAddIn
                     {
                         if (!(Accounts == null || Accounts.Count == 0 || Accounts.Contains(store.DisplayName))) continue;
                         cal = store.GetDefaultFolder(Outlook.OlDefaultFolders.olFolderCalendar) as Outlook.Folder;
-                        AddApptInfos(appts, RetrieveAppointmentsForFolder(cal));
+                        appts.AddRange(RetrieveAppointmentsForFolder(cal));
                     }
                     catch (Exception ex) { Log("RetrieveAppointments: Store übersprungen", ex); }
                     finally
@@ -1080,39 +1110,20 @@ namespace OutlookM365TodoAddIn
                 // Termine, die ein offenes Kontextmenü/Dialog noch braucht, bleiben bis dahin am Leben.
                 ReleaseReplaced(replaced);
             }
-            string timing = "[" + _trigger + "] " + (cacheStale ? "laden=" + tLoad + "ms sortieren=" + tSort + "ms " : "Cache ")
+            Perf("[" + _trigger + "] " + (cacheStale ? "laden=" + tLoad + "ms sortieren=" + tSort + "ms " : "Cache ")
                  + "kalender=" + tCal + "ms filter=" + tFilter + "ms liste=" + tList + "ms gesamt="
                  + swTotal.ElapsedMilliseconds + "ms | Cache=" + _cachedAppts.Count + " gefiltert=" + visible.Count
-                 + " angezeigt=" + shown;
-            if (!_firstLoadLogged)
-            {
-                _firstLoadLogged = true;
-                Log("Erstladung " + timing);
-            }
-            else if (swTotal.ElapsedMilliseconds > SLOW_LOG_MS) Log("RetrieveAppointments " + timing);
-            else Perf(timing);
+                 + " angezeigt=" + shown);
+            if (swTotal.ElapsedMilliseconds > SLOW_LOG_MS)
+                Log("RetrieveAppointments: " + swTotal.ElapsedMilliseconds + " ms, " + _cachedAppts.Count + " Termine im Cache");
         }
 
         private List<Outlook.AppointmentItem> RetrieveAppointmentsForFolder(Outlook.Folder cal)
         {
-            // Monat der Auswahl + 90 Tage; Beginn RANGE_PAD_DAYS vor dem Monatsraster (GRID_LEAD_DAYS), damit
-            // Termine, die davor anfangen und hineinreichen, enthalten sind (exakt gefiltert wird in RetrieveAppointments).
+            // Monat der Auswahl + 90 Tage; RANGE_PAD_DAYS früher beginnen, damit Termine, die vor dem
+            // Monatsersten anfangen und hineinreichen, enthalten sind (exakt gefiltert wird in RetrieveAppointments).
             var start = new DateTime(_selectedDate.Year, _selectedDate.Month, 1);
-            return CollectAppointments(cal, start.AddDays(-GRID_LEAD_DAYS - RANGE_PAD_DAYS), start.AddMonths(1).AddDays(90));
-        }
-
-        // Start/End jedes Termins einmal lesen. Ein nicht lesbarer Termin wird protokolliert und ausgelassen.
-        private static void AddApptInfos(List<ApptInfo> target, List<Outlook.AppointmentItem> items)
-        {
-            foreach (var item in items)
-            {
-                try { target.Add(new ApptInfo(item)); }
-                catch (Exception ex)
-                {
-                    Log("AddApptInfos: Termin übersprungen", ex);
-                    ComUtil.Release(item);
-                }
-            }
+            return CollectAppointments(cal, start.AddDays(-RANGE_PAD_DAYS), start.AddMonths(1).AddDays(90));
         }
 
         // Termine des Zeitraums einsammeln — ohne Eigenschaftszugriff während des Durchlaufs.
@@ -1176,14 +1187,14 @@ namespace OutlookM365TodoAddIn
             finally { ComUtil.Release(i); }   // Restrict liefert eine eigene Items-Instanz
         }
 
-        private static int CompareAppointments(ApptInfo x, ApptInfo y)
+        private static int CompareAppointments(Outlook.AppointmentItem x, Outlook.AppointmentItem y)
             => x.Start.CompareTo(y.Start);
 
         // ══════════════════════════════════════════════════════════════════
         // TERMINLISTE — Darstellung
         // ══════════════════════════════════════════════════════════════════
 
-        private int BuildItemsPanel(List<ApptInfo> appts)
+        private int BuildItemsPanel(List<Outlook.AppointmentItem> appts)
         {
             _flpAppointments.SuspendLayout();
             _listToolTip.RemoveAll();                 // Referenzen auf die alten Zeilen freigeben
@@ -1291,7 +1302,7 @@ namespace OutlookM365TodoAddIn
 
         // ── Termin-Eintrag ────────────────────────────────────────────────
 
-        private TableLayoutPanel BuildAppointmentEntry(ApptInfo appt, int width, int rowH)
+        private TableLayoutPanel BuildAppointmentEntry(Outlook.AppointmentItem appt, int width, int rowH)
         {
             bool  hasLoc   = !string.IsNullOrEmpty(appt.Location);
             bool  hasCat   = !string.IsNullOrEmpty(appt.Categories);
@@ -1345,7 +1356,7 @@ namespace OutlookM365TodoAddIn
             }
 
             TintChildren(tbl, rowBg);
-            AttachEvents(tbl, appt.Item, BuildApptTooltip(appt));
+            AttachEvents(tbl, appt, BuildApptTooltip(appt));
             return tbl;
         }
 
@@ -1396,7 +1407,7 @@ namespace OutlookM365TodoAddIn
                 AttachEvents(child, appt, tooltip);
         }
 
-        private string BuildApptTooltip(ApptInfo appt)
+        private string BuildApptTooltip(Outlook.AppointmentItem appt)
         {
             string s = $"{appt.Start.ToShortTimeString()} – {appt.End.ToShortTimeString()}  {appt.Subject}";
             if (!string.IsNullOrEmpty(appt.Location)) s += "\nOrt: " + appt.Location;
@@ -1419,59 +1430,16 @@ namespace OutlookM365TodoAddIn
                              .ToArray();
         }
 
-        // Kategorie aus der Hauptkategorienliste; null wenn nicht vorhanden. Pro Ladevorgang ein COM-Zugriff je Name.
-        private CategoryInfo FindCategory(string name)
+        // Kategorie aus der Hauptkategorienliste; null wenn nicht vorhanden.
+        private static Outlook.Category FindCategory(string name)
         {
-            CategoryInfo info;
-            if (_categoryCache.TryGetValue(name, out info)) return info;
-            Outlook.Category c = null;
-            try
-            {
-                c = Globals.ThisAddIn.Application.Session.Categories[name] as Outlook.Category;
-                if (c != null) info = new CategoryInfo(c.Name, c.Color);
-            }
-            catch { info = null; }
-            finally { ComUtil.Release(c); }
-            _categoryCache[name] = info;
-            return info;
-        }
-
-        // Name und Farbe einer Hauptkategorie (ohne COM-Verweis)
-        private sealed class CategoryInfo
-        {
-            internal readonly string Name;
-            internal readonly Outlook.OlCategoryColor Color;
-
-            internal CategoryInfo(string name, Outlook.OlCategoryColor color) { Name = name; Color = color; }
-        }
-
-        // Termin mit zwischengespeicherten Werten. Start/End werden sofort gelesen, die Anzeigefelder erst beim
-        // ersten Zugriff: andere Eigenschaften für alle Termine zu lesen kann Outlook lange blockieren
-        // (Messung 30.11.2026). Item bleibt für Öffnen, Löschen und Antworten erhalten.
-        private sealed class ApptInfo
-        {
-            internal readonly Outlook.AppointmentItem Item;
-            internal readonly DateTime Start;
-            internal readonly DateTime End;
-            private string _subject, _location, _categories;
-            private bool?  _allDay;
-
-            internal ApptInfo(Outlook.AppointmentItem item)
-            {
-                Item  = item;
-                Start = item.Start;
-                End   = item.End;
-            }
-
-            internal string Subject     => _subject    ?? (_subject    = Item.Subject    ?? "");
-            internal string Location    => _location   ?? (_location   = Item.Location   ?? "");
-            internal string Categories  => _categories ?? (_categories = Item.Categories ?? "");
-            internal bool   AllDayEvent => (_allDay ?? (_allDay = Item.AllDayEvent)).Value;
+            try { return Globals.ThisAddIn.Application.Session.Categories[name] as Outlook.Category; }
+            catch { return null; }
         }
 
         // ── Termin öffnen ─────────────────────────────────────────────────
 
-        private Color GetApptBarColor(ApptInfo appt)
+        private Color GetApptBarColor(Outlook.AppointmentItem appt)
         {
             var cats = SplitCategories(appt.Categories);
             if (cats.Length > 0)
@@ -1523,12 +1491,12 @@ namespace OutlookM365TodoAddIn
             => ReferenceEquals(a, _contextMenuAppt) || ReferenceEquals(a, _openAppt);
 
         // Abgelösten Cache freigeben; Termine in Gebrauch (Kontextmenü, Öffnen/Löschen-Dialog) zurückstellen.
-        private void ReleaseReplaced(List<ApptInfo> old)
+        private void ReleaseReplaced(List<Outlook.AppointmentItem> old)
         {
-            foreach (var info in old)
+            foreach (var a in old)
             {
-                if (IsInUse(info.Item)) _deferredRelease.Add(info.Item);
-                else ComUtil.Release(info.Item);
+                if (IsInUse(a)) _deferredRelease.Add(a);
+                else ComUtil.Release(a);
             }
             // früher zurückgestellte Termine, die inzwischen frei sind
             for (int n = _deferredRelease.Count - 1; n >= 0; n--)
