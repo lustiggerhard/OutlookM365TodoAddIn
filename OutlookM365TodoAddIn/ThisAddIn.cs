@@ -2,9 +2,15 @@
  * @file    ThisAddIn.cs
  * @brief   VSTO Add-In Einstiegspunkt.
  * @author  Gerhard Lustig <gerhard@lustig.at>
- * @version 1.13.0
- * @date    2026-12-22
+ * @version 1.14.0
+ * @date    2026-12-26
  * @history
+ *   1.14.0 2026-12-26  Start ohne Outlook-Fenster (z. B. per COM-Skript gestartet):
+ *                      - CreateTaskPane gibt bei fehlendem ActiveExplorer nicht mehr mit MessageBox auf,
+ *                        sondern wartet auf Application.Explorers.NewExplorer und legt das Pane an,
+ *                        sobald das erste Fenster erscheint (WaitForExplorer/Explorers_NewExplorer).
+ *                      - Guard gegen doppeltes Anlegen des Panes (mehrere NewExplorer-Events/Retry-Ketten).
+ *                      - Shutdown hängt NewExplorer ab und gibt Explorers frei.
  *   1.13.0 2026-12-22  Pane fehlte nach dem Start / Startverzögerung:
  *                      - Settings.Visible wird nur noch in ToDoTaskPane_VisibleChanged geändert. Ausblenden
  *                        gilt erst als Benutzeraktion, wenn das Explorer-Fenster HIDE_CONFIRM_MS später noch
@@ -98,6 +104,11 @@ namespace OutlookM365TodoAddIn
         private readonly List<Outlook.Items>  _calItemsList = new List<Outlook.Items>();
         private Outlook.Explorer _explorer;
 
+        // Explorers-Auflistung für den NewExplorer-Event (nur solange noch kein Fenster da war).
+        private Outlook.Explorers _explorers;
+        // true, solange ein per NewExplorer ausgelöster Anlegeversuch auf seinen Timer wartet.
+        private bool _newExplorerPending = false;
+
         // E_FAIL HRESULT als signed int (0x80004005)
         private const int HRESULT_E_FAIL = unchecked((int)0x80004005);
 
@@ -170,6 +181,9 @@ namespace OutlookM365TodoAddIn
         // genau einmal, sonst entstünden bei einem späteren E_FAIL doppelte Panes und Event-Handler.
         private void CreateTaskPane(int retriesLeft, int nextDelayMs)
         {
+            // Pane existiert bereits (zweiter NewExplorer-Event, parallele Retry-Kette) oder Outlook fährt herunter
+            if (_isShuttingDown || ToDoTaskPane != null) return;
+
             var swPane = System.Diagnostics.Stopwatch.StartNew();
             Outlook.Explorer explorer;
 
@@ -184,8 +198,9 @@ namespace OutlookM365TodoAddIn
                         ScheduleTaskPaneRetry(retriesLeft, nextDelayMs);
                         return;
                     }
-                    AppointmentsControl.Log("ThisAddIn.CreateTaskPane: kein ActiveExplorer nach allen Versuchen");
-                    MessageBox.Show("Error creating TaskPane: kein ActiveExplorer nach mehreren Versuchen.");
+                    // Kein Fenster (Outlook z. B. per COM-Skript ohne UI gestartet): auf das erste Fenster warten
+                    AppointmentsControl.Log("ThisAddIn.CreateTaskPane: kein ActiveExplorer nach allen Versuchen — warte auf NewExplorer");
+                    WaitForExplorer();
                     return;
                 }
 
@@ -219,6 +234,9 @@ namespace OutlookM365TodoAddIn
                 return;
             }
 
+            // Pane ist angelegt: auf weitere Fenster muss nicht mehr gewartet werden
+            UnhookNewExplorer();
+
             // Phase 2: Events, Timer und Einstellungen verdrahten (ohne Retry)
             try
             {
@@ -231,6 +249,59 @@ namespace OutlookM365TodoAddIn
                 AppointmentsControl.Log("ThisAddIn.WireTaskPane", exc);
                 MessageBox.Show(string.Format("Error creating TaskPane: {0}", exc.ToString()));
             }
+        }
+
+        // Wartet auf das erste Outlook-Fenster. Explorers muss in einem Klassenfeld leben,
+        // sonst sammelt der GC den RCW ein und NewExplorer feuert nicht mehr.
+        private void WaitForExplorer()
+        {
+            if (_explorers != null) return;
+            try
+            {
+                _explorers = this.Application.Explorers;
+                ((Outlook.ExplorersEvents_Event)_explorers).NewExplorer += Explorers_NewExplorer;
+            }
+            catch (Exception ex)
+            {
+                AppointmentsControl.Log("ThisAddIn.WaitForExplorer", ex);
+                ComUtil.Release(_explorers);
+                _explorers = null;
+            }
+        }
+
+        // Erstes Fenster ist da: Pane nach kurzer Verzögerung anlegen (Fenster ist im Event noch nicht fertig).
+        private void Explorers_NewExplorer(Outlook.Explorer explorer)
+        {
+            try
+            {
+                if (_isShuttingDown || ToDoTaskPane != null || _newExplorerPending) return;
+                _newExplorerPending = true;
+                AppointmentsControl.Log("Explorers_NewExplorer: Fenster erschienen — lege Task Pane an");
+                var t = new System.Windows.Forms.Timer { Interval = 1000 };
+                t.Tick += (s, ev) =>
+                {
+                    t.Stop();
+                    t.Dispose();
+                    _newExplorerPending = false;
+                    try { CreateTaskPane(5, 1000); }
+                    catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.Explorers_NewExplorer: CreateTaskPane", ex); }
+                };
+                t.Start();
+            }
+            catch (Exception ex)
+            {
+                _newExplorerPending = false;
+                AppointmentsControl.Log("ThisAddIn.Explorers_NewExplorer", ex);
+            }
+        }
+
+        private void UnhookNewExplorer()
+        {
+            if (_explorers == null) return;
+            try { ((Outlook.ExplorersEvents_Event)_explorers).NewExplorer -= Explorers_NewExplorer; }
+            catch (Exception ex) { AppointmentsControl.Log("ThisAddIn.UnhookNewExplorer", ex); }
+            ComUtil.Release(_explorers);
+            _explorers = null;
         }
 
         private void WireTaskPane(Outlook.Explorer explorer)
@@ -524,6 +595,8 @@ namespace OutlookM365TodoAddIn
         // Outlook-Events abhängen und die dafür gehaltenen COM-Objekte freigeben.
         private void UnhookOutlookEvents()
         {
+            UnhookNewExplorer();
+
             for (int n = 0; n < _calItemsList.Count; n++)
             {
                 try
